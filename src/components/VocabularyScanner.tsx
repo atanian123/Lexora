@@ -1,5 +1,5 @@
 import { liveQuery } from "dexie";
-import { ArrowRight, Camera, ImagePlus, Languages, Plus, X } from "lucide-react";
+import { ArrowRight, Camera, ClipboardPaste, FileText, ImagePlus, Languages, NotebookPen, Plus, RotateCcw, X } from "lucide-react";
 import { type ChangeEvent, type ReactNode, type SubmitEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -8,13 +8,17 @@ import { createInitialCardState, db } from "../lib/db";
 import { createId, nowIso } from "../lib/ids";
 import { fetchScanTranslation } from "../lib/translation";
 import { findDuplicateVocabularyRows, normalizeDuplicateText, scanEntryContent, splitTranslations, vocabularyIdentity, type VocabularyIdentity } from "../lib/vocabulary";
-import type { ScanMode, ScannedWord } from "../lib/vocabularyScan";
+import type { NotebookScan, ScanMode, ScanRotation, ScannedWord } from "../lib/vocabularyScan";
 import type { Deck, LearningSetup, WordEntry } from "../types";
 import { AppSelect } from "./AppSelect";
 import { FlagIcon } from "./ui";
 
 interface ReviewRow extends ScannedWord {
   id: string;
+}
+
+function createReviewRows(words: ScannedWord[]): ReviewRow[] {
+  return words.map((word) => ({ ...word, id: createId("scan") }));
 }
 
 function ScanChoice({ name, value, selected, onSelect, children }: {
@@ -49,10 +53,15 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
   const photoInput = useRef<HTMLInputElement>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
   const scan = useRef<AbortController | null>(null);
+  const notebookReviewRows = useRef<ReviewRow[] | null>(null);
   const [mode, setMode] = useState<ScanMode>("targetOnly");
   const [translationFirst, setTranslationFirst] = useState(false);
   const [deckId, setDeckId] = useState(defaultDeckId);
   const [rows, setRows] = useState<ReviewRow[] | null>(null);
+  const [notebook, setNotebook] = useState<NotebookScan & { translationFirst: boolean }>();
+  const [notebookRotation, setNotebookRotation] = useState<ScanRotation>(0);
+  const [transcript, setTranscript] = useState<string>();
+  const [transcriptDraft, setTranscriptDraft] = useState<string>();
   const [photo, setPhoto] = useState<File>();
   const [preview, setPreview] = useState<string>();
   const [reading, setReading] = useState<number | null>(null);
@@ -61,9 +70,12 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
   const [message, setMessage] = useState("");
   const [saved, setSaved] = useState<VocabularyIdentity[]>([]);
   const busy = reading !== null || translating !== undefined || saving;
+  const paired = mode === "paired" || mode === "handwritten";
   const destination = decks.some((deck) => deck.id === deckId) ? deckId : defaultDeckId;
   const targetName = localizedLanguageName(setup.targetLanguage, i18n.language);
   const baseName = localizedLanguageName(setup.baseLanguage, i18n.language);
+  const notebookReadings = notebook ? [notebook, ...notebook.alternatives] : [];
+  const notebookReading = notebookReadings.find(({ rotation }) => rotation === notebookRotation);
 
   useEffect(() => () => scan.current?.abort(), []);
 
@@ -99,40 +111,70 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
     return () => URL.revokeObjectURL(url);
   }, [photo]);
 
-  async function readPhoto(event: ChangeEvent<HTMLInputElement>) {
+  function readPhoto(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file || scan.current || saving) return;
+    if (file) void scanPhoto(file);
+  }
+
+  async function scanPhoto(file: File, rotation?: ScanRotation) {
+    if (scan.current || saving) return;
 
     const controller = new AbortController();
     scan.current = controller;
     const { signal } = controller;
+    const scanMode = rotation === undefined ? mode : "handwritten";
+    const scanOrder = rotation === undefined ? translationFirst : notebook?.translationFirst ?? translationFirst;
+    const scanPaired = scanMode === "paired" || scanMode === "handwritten";
     setReading(0);
     setMessage("");
     let translationStarted = false;
     try {
-      const { recognizeVocabulary, parseScannedVocabulary } = await import("../lib/vocabularyScan");
+      const { recognizeVocabulary, parseScannedVocabulary, selectPassageLookups } = await import("../lib/vocabularyScan");
       signal.throwIfAborted();
-      const languages = mode === "paired" ? [setup.targetLanguage, setup.baseLanguage] : [setup.targetLanguage];
-      const text = await recognizeVocabulary(file, languages, signal, setReading, translationFirst);
-      const recognized = parseScannedVocabulary(text, mode, translationFirst, setup)
-        .map((row) => ({ ...row, id: createId("scan") }));
+      const languages = scanPaired ? [setup.targetLanguage, setup.baseLanguage] : [setup.targetLanguage];
+      const text = await recognizeVocabulary(file, languages, signal, setReading, scanOrder, scanMode, rotation);
+      const recognized = createReviewRows(parseScannedVocabulary(text, scanMode, scanOrder, setup));
+      if (typeof text !== "string" && text.layout === "notebook") {
+        setPhoto(file);
+        const { text: recognizedText, rotation: angle, confidence, columns } = text;
+        setNotebook((current) => rotation === undefined || !current ? { ...text, translationFirst: scanOrder } : {
+          ...current,
+          alternatives: [...current.alternatives, { rotation: angle, text: recognizedText, confidence, columns }],
+          untried: current.untried.filter((option) => option !== angle)
+        });
+        setNotebookRotation(angle);
+        showNotebookReview(recognizedText, recognized);
+        return;
+      }
       if (recognized.length === 0) {
         setMessage(t("scan.noText"));
         return;
       }
       setPhoto(file);
+      setNotebook(undefined);
+      setTranscript(undefined);
+      setTranscriptDraft(undefined);
       setRows(recognized);
-      setReading(null);
 
-      if (mode === "targetOnly") {
+      if (!scanPaired) {
         translationStarted = true;
-        const suggestions = new Map<string, string>();
+        let lookups = recognized;
         let missing = false;
-        let limitReached = false;
-        for (const [index, row] of recognized.entries()) {
+        if (scanMode === "passage") {
+          // The live review query may still be loading when OCR first produces rows.
+          const existing = await db.words.where("learningSetupId").equals(setup.id).toArray();
           signal.throwIfAborted();
-          setTranslating({ current: index + 1, total: recognized.length });
+          const plan = selectPassageLookups(recognized, existing.map(vocabularyIdentity));
+          lookups = plan.lookups;
+          missing = plan.deferred;
+        }
+        setReading(null);
+        const suggestions = new Map<string, string>();
+        let limitReached = false;
+        for (const [index, row] of lookups.entries()) {
+          signal.throwIfAborted();
+          setTranslating({ current: index + 1, total: lookups.length });
           const key = normalizeDuplicateText(row.targetText);
           let translation = suggestions.get(key);
           if (translation === undefined) {
@@ -166,6 +208,69 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
         if (translationStarted) void onRefresh();
       }
     }
+  }
+
+  function showNotebookReview(text: string, recognized: ReviewRow[], notice = "") {
+    const review = recognized.length ? recognized : null;
+    notebookReviewRows.current = review;
+    setRows(review);
+    setTranscript(text);
+    setTranscriptDraft(review ? undefined : text);
+    setMessage(review ? notice : t(text.trim() ? "scan.notebookNoPairs" : "scan.noText"));
+  }
+
+  function pasteNotebookText() {
+    // Rows from another scan, or an edited transcript, would be lost without a prompt.
+    const hasEdits = rows !== notebookReviewRows.current ||
+      (transcriptDraft !== undefined && transcriptDraft !== (notebookReading?.text ?? ""));
+    if (hasEdits && !window.confirm(t("scan.discardScanEdits"))) return;
+    notebookReviewRows.current = null;
+    setNotebook(undefined);
+    setPhoto(undefined);
+    setRows(null);
+    setTranscript("");
+    setTranscriptDraft("");
+    setMessage("");
+  }
+
+  async function rotateNotebook() {
+    if (!notebook || !notebookReading || !photo || busy) return;
+    const hasEdits = rows !== notebookReviewRows.current || (transcriptDraft ?? transcript) !== notebookReading.text;
+    if (hasEdits && !window.confirm(t("scan.replaceTranscript"))) return;
+    const { nextNotebookRotation, parseScannedVocabulary } = await import("../lib/vocabularyScan");
+    const rotation = nextNotebookRotation(notebook, notebookRotation);
+    const reading = notebookReadings.find((result) => result.rotation === rotation);
+    if (!reading) {
+      await scanPhoto(photo, rotation);
+      return;
+    }
+    setNotebookRotation(rotation);
+    const parsed = parseScannedVocabulary({ ...notebook, ...reading, columns: reading.columns },
+      "handwritten", notebook.translationFirst, setup);
+    showNotebookReview(reading.text, createReviewRows(parsed));
+  }
+
+  async function reviewNotebook() {
+    if (transcriptDraft === undefined || busy) return;
+    if (notebook && rows && transcriptDraft === transcript) {
+      setTranscriptDraft(undefined);
+      setMessage("");
+      return;
+    }
+    const { isColumnPairedPaste, parseScannedVocabulary } = await import("../lib/vocabularyScan");
+    const input = notebook && notebookReading
+      ? { ...notebook, ...notebookReading, columns: notebookReading.columns, text: transcriptDraft }
+      : transcriptDraft;
+    const order = notebook?.translationFirst ?? translationFirst;
+    const parsed = parseScannedVocabulary(input, "handwritten", order, setup);
+    if (!parsed.length) {
+      setMessage(t("scan.notebookNoPairs"));
+      return;
+    }
+    if (rows !== notebookReviewRows.current && !window.confirm(t("scan.replaceReview"))) return;
+    // Only pasted text falls back to column pairing, so a scanned notebook never shows this notice.
+    const columnPaired = typeof input === "string" && isColumnPairedPaste(input, order);
+    showNotebookReview(transcriptDraft, createReviewRows(parsed), columnPaired ? t("scan.pastedColumnsCheck") : "");
   }
 
   function updateRow(id: string, changes: Partial<ScannedWord>) {
@@ -237,13 +342,21 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
                 <FlagIcon code={setup.targetLanguage} />
                 <span>{t("scan.targetOnly", { language: targetName })}</span>
               </ScanChoice>
+              <ScanChoice name={`${optionsId}-mode`} value="passage" selected={mode === "passage"} onSelect={() => setMode("passage")}>
+                <FileText size={19} className="shrink-0" aria-hidden="true" />
+                <span>{t("scan.passage")}</span>
+              </ScanChoice>
               <ScanChoice name={`${optionsId}-mode`} value="paired" selected={mode === "paired"} onSelect={() => setMode("paired")}>
                 <Languages size={19} className="shrink-0" aria-hidden="true" />
                 <span>{t("scan.paired")}</span>
               </ScanChoice>
+              <ScanChoice name={`${optionsId}-mode`} value="handwritten" selected={mode === "handwritten"} onSelect={() => setMode("handwritten")}>
+                <NotebookPen size={19} className="shrink-0" aria-hidden="true" />
+                <span>{t("scan.handwritten")}</span>
+              </ScanChoice>
             </div>
           </fieldset>
-          {mode === "paired" ? (
+          {paired ? (
             <fieldset className="scan-option-group" disabled={busy}>
               <legend className="app-label text-sm font-semibold">{t("scan.order")}</legend>
               <div className="scan-option-list">
@@ -259,7 +372,9 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
             </fieldset>
           ) : null}
         </div>
-        <p className="app-muted text-sm">{t(mode === "paired" ? "scan.pairedHint" : "scan.targetHint")}</p>
+        <p className="app-muted text-sm">{t({
+          targetOnly: "scan.targetHint", passage: "scan.passageHint", paired: "scan.pairedHint", handwritten: "scan.handwrittenHint"
+        }[mode])}</p>
         <input ref={photoInput} type="file" accept="image/*" hidden onChange={readPhoto} />
         <input ref={cameraInput} type="file" accept="image/*" capture="environment" hidden onChange={readPhoto} />
         <div className="flex flex-wrap gap-2">
@@ -269,19 +384,64 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
           <button className="app-button app-button-secondary [@media(pointer:fine)]:hidden" type="button" disabled={busy} onClick={() => cameraInput.current?.click()}>
             <Camera size={17} /> {t("scan.takePhoto")}
           </button>
+          {mode === "handwritten" ? (
+            <button className="app-button app-button-secondary" type="button" disabled={busy || (!photo && transcriptDraft !== undefined)}
+              onClick={pasteNotebookText}>
+              <ClipboardPaste size={17} aria-hidden="true" /> {t("scan.pasteText")}
+            </button>
+          ) : null}
         </div>
+        {mode === "handwritten" ? <p className="app-muted text-sm">{t("scan.handwrittenPasteHint")}</p> : null}
         <div className="app-muted empty:hidden text-sm" role="status">
           {reading !== null ? t("scan.reading", { progress: reading }) : null}
           {translating ? t("scan.translating", translating) : null}
           {message ? <p>{message}</p> : null}
         </div>
-        {preview ? (
+        {photo && preview ? (
           <details className="app-subpanel p-3">
             <summary className="app-heading cursor-pointer text-sm font-semibold">{t("scan.sourcePhoto")}</summary>
             <img className="mt-2 max-h-80 max-w-full object-contain" src={preview} alt={t("scan.sourcePhoto")} />
           </details>
         ) : null}
-        {rows ? (
+        {transcript !== undefined ? (
+          <div className="grid gap-2">
+            {notebookReading && notebookReading.confidence < 65 ? <p className="app-warning-text text-sm">{t("scan.notebookUnclear")}</p> : null}
+            {transcriptDraft !== undefined ? (
+              <>
+                <label className="app-label grid gap-1 text-sm font-semibold">
+                  {t("scan.transcript")}
+                  <textarea className="app-input font-normal" rows={6} value={transcriptDraft} disabled={busy}
+                    onChange={(event) => setTranscriptDraft(event.target.value)} />
+                </label>
+                {notebookReading?.columns ? <p className="app-muted text-sm">{t("scan.notebookColumnSeparator")}</p> : null}
+              </>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              {transcriptDraft === undefined ? (
+                <button type="button" className="text-button" disabled={busy} onClick={() => setTranscriptDraft(transcript)}>
+                  {t("scan.editTranscript")}
+                </button>
+              ) : (
+                <>
+                  <button type="button" className="app-button app-button-primary" disabled={busy || !transcriptDraft.trim()}
+                    onClick={() => void reviewNotebook()}>{t("scan.reviewPairs")}</button>
+                  {rows ? (
+                    <button type="button" className="app-button app-button-secondary" disabled={busy} onClick={() => {
+                      setTranscriptDraft(undefined);
+                      setMessage("");
+                    }}>{t("common.cancel")}</button>
+                  ) : null}
+                </>
+              )}
+              {notebook && (notebook.alternatives.length > 0 || notebook.untried.length > 0) ? (
+                <button className="app-button app-button-secondary" type="button" disabled={busy} onClick={() => void rotateNotebook()}>
+                  <RotateCcw size={16} aria-hidden="true" /> {t("scan.rotatePhoto")}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+        {rows && transcriptDraft === undefined ? (
           <form className="scan-review" onSubmit={importRows} noValidate>
             <div className="scan-review-head">
               <h3 className="app-heading font-semibold">{t("scan.review")}</h3>

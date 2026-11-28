@@ -1,10 +1,14 @@
-import { createWorker, OEM, PSM, type Worker, type WorkerParams } from "tesseract.js";
+import { createWorker, OEM, PSM, type Page, type Worker, type WorkerParams } from "tesseract.js";
 import workerPath from "tesseract.js/dist/worker.min.js?url";
 
 import type { LanguageCode, LearningSetup } from "../types";
+import { findNotebookDashLayout, formatNotebookColumns, parseNotebookColumns, parseNotebookPairs, parsePastedNotebookColumns,
+  readNotebookDashRows } from "./notebookScan";
+import { cleanPassageImage, detectGridPaper, isolatePenInk } from "./scanImage";
 import { slashParts, splitScannedVariants } from "./scannedVariants";
+import { findDuplicateVocabularyRows, splitTranslations, type VocabularyIdentity } from "./vocabulary";
 import { recognizeVocabularyCards } from "./vocabularyCards";
-import { recognizeVocabularyColumns, type RecognizedPair } from "./vocabularyColumns";
+import { alignRecognizedVocabularyColumns, recognizeVocabularyColumns, type RecognizedPair } from "./vocabularyColumns";
 import { extractBracketNotes, findBracketNotes } from "./vocabularyNotes";
 
 const ocrLanguages: Record<LanguageCode, string> = {
@@ -18,7 +22,31 @@ const ocrLanguages: Record<LanguageCode, string> = {
   ru: "rus"
 };
 
-export type ScanMode = "targetOnly" | "paired";
+export type ScanMode = "targetOnly" | "passage" | "paired" | "handwritten";
+
+export type ScanRotation = 0 | 90 | 180 | 270;
+
+export interface NotebookReading {
+  text: string;
+  rotation: ScanRotation;
+  confidence: number;
+  columns?: boolean;
+}
+
+export interface NotebookScan extends NotebookReading {
+  layout: "notebook";
+  alternatives: NotebookReading[];
+  untried: ScanRotation[];
+}
+
+interface NotebookRotationResult {
+  angle: ScanRotation;
+  score: number;
+  confidence: number;
+  pairs: number;
+  text: string;
+  alignedDashes?: boolean;
+}
 
 export interface ScannedWord {
   targetText: string;
@@ -28,17 +56,94 @@ export interface ScannedWord {
   translationClipped?: boolean;
 }
 
-type RecognizedVocabulary = string | {
+type RecognizedVocabulary = string | NotebookScan | {
   layout: "cards" | "columns";
   pairs: RecognizedPair[];
 };
+
+type PassageReading = Pick<Page, "text" | "confidence">;
+
+export async function readPassageText(original: PassageReading, retry: () => Promise<PassageReading>) {
+  const wordCount = original.text.match(/\p{L}+/gu)?.length ?? 0;
+  if (original.confidence >= 60 && wordCount >= 5) return original.text;
+
+  const cleaned = await retry();
+  // A page of punctuation or halftone marks can have high confidence without containing any words.
+  if (/\p{L}/u.test(cleaned.text) && (wordCount === 0 || cleaned.confidence > original.confidence)) return cleaned.text;
+  return original.text;
+}
+
+export function selectPassageLookups<T extends ScannedWord>(rows: readonly T[], saved: readonly VocabularyIdentity[], cap = 50) {
+  const duplicates = findDuplicateVocabularyRows(rows, saved);
+  const pending = rows.filter((row, index) => row.targetText.trim() && !duplicates.has(index) && splitTranslations(row.translations).length === 0);
+  const lookups = pending.slice(0, cap);
+  return { lookups, deferred: pending.length > lookups.length };
+}
+
+export function notebookRotationOptions(width: number, height: number, rotation?: ScanRotation): ScanRotation[] {
+  if (rotation !== undefined) return [rotation];
+  return height > width ? [0, 270, 90] : [0, 180];
+}
+
+// Pasted text without separators can only be paired by splitting it into two equal columns.
+export function isColumnPairedPaste(text: string, translationFirst: boolean) {
+  return !parseNotebookPairs(text, translationFirst).length && parsePastedNotebookColumns(text, translationFirst).length > 0;
+}
+
+export function scoreNotebookReading(text: string, confidence: number, translationFirst: boolean) {
+  if (!/\p{L}/u.test(text)) return -1;
+  const tokens = text.trim().split(/\s+/u);
+  const words = tokens.filter((token) => {
+    const letters = token.replace(/^[\-–—,;.:?!()]+|[\-–—,;.:?!()]+$/gu, "").normalize("NFC").replace(/\p{M}/gu, "");
+    return /^(?:\p{Script=Latin}{3,}|\p{Script=Cyrillic}{3,})$/u.test(letters) && !/^(.)\1+$/iu.test(letters);
+  }).length;
+  const visible = text.match(/\S/gu)?.length ?? 1;
+  const symbols = text.match(/[^\p{L}\p{M}\s\-–—,;.:?!()]/gu)?.length ?? 0;
+  const pairs = Math.min(parseNotebookPairs(text, translationFirst).length, 8);
+  return pairs * 6 + 24 * words / tokens.length + 24 * (1 - symbols / visible) + confidence * 0.05;
+}
+
+export function chooseNotebookRotation<T extends NotebookRotationResult>(results: readonly T[]): T[] {
+  const ranked = results.filter(({ score }) => score !== -1).sort((first, second) =>
+    second.score - first.score || Number(second.pairs > 0) - Number(first.pairs > 0));
+  if (ranked.length) {
+    const withDashes = ranked.filter(({ alignedDashes }) => alignedDashes);
+    const candidates = withDashes.length ? withDashes : ranked;
+    const upright = candidates.find(({ angle }) => angle === 0);
+    const preferred = upright && candidates[0].score - upright.score <= 2 ? upright : candidates[0];
+    return [preferred, ...ranked.filter((result) => result !== preferred)];
+  }
+  const fallback = results.find(({ angle }) => angle === 0) ?? results[0];
+  return fallback ? [fallback] : [];
+}
+
+export function nextNotebookRotation(notebook: NotebookScan, currentRotation: ScanRotation): ScanRotation {
+  const ranked = [notebook, ...notebook.alternatives];
+  const next = ranked[ranked.findIndex(({ rotation }) => rotation === currentRotation) + 1];
+  return next?.rotation ?? notebook.untried[0] ?? notebook.rotation;
+}
+
+function rotatePhoto(photo: HTMLCanvasElement, rotation: ScanRotation) {
+  const canvas = document.createElement("canvas");
+  const sideways = rotation === 90 || rotation === 270;
+  canvas.width = sideways ? photo.height : photo.width;
+  canvas.height = sideways ? photo.width : photo.height;
+  const painter = canvas.getContext("2d", { alpha: false });
+  if (!painter) throw new Error("Could not rotate the photo.");
+  painter.translate(canvas.width / 2, canvas.height / 2);
+  painter.rotate(rotation * Math.PI / 180);
+  painter.drawImage(photo, -photo.width / 2, -photo.height / 2);
+  return canvas;
+}
 
 export async function recognizeVocabulary(
   file: File,
   languages: LanguageCode[],
   signal: AbortSignal,
   onProgress: (progress: number) => void,
-  translationFirst = false
+  translationFirst = false,
+  mode: ScanMode = languages.length > 1 ? "paired" : "targetOnly",
+  rotation?: ScanRotation
 ): Promise<RecognizedVocabulary> {
   const bitmap = await createImageBitmap(file);
   const canvas = document.createElement("canvas");
@@ -74,7 +179,7 @@ export async function recognizeVocabulary(
     let reportedProgress = 0;
     const parameters: Partial<WorkerParams> = { preserve_interword_spaces: "1" };
 
-    async function recognizeWithModel(image: HTMLCanvasElement, model: string, blocks = false, mode = PSM.SINGLE_BLOCK) {
+    async function recognizeWithModel(image: HTMLCanvasElement, model: string, blocks = false, mode = PSM.SINGLE_BLOCK, text = !blocks) {
       signal.throwIfAborted();
       timeout = window.setTimeout(() => fail(new Error("Text recognition timed out.")), 120_000);
       try {
@@ -103,11 +208,67 @@ export async function recognizeVocabulary(
         activeModel = model;
         signal.throwIfAborted();
         await worker.setParameters({ ...parameters, tessedit_pageseg_mode: mode });
-        const { data } = await worker.recognize(image, {}, { text: !blocks, blocks });
+        const { data } = await worker.recognize(image, {}, { text, blocks });
         return data;
       } finally {
         window.clearTimeout(timeout);
       }
+    }
+
+    if (mode === "passage") {
+      totalPasses = 2;
+      const original = await recognizeWithModel(canvas, combinedModel, false, PSM.AUTO);
+      return readPassageText(original, async () => {
+        const context = canvas.getContext("2d");
+        if (!context) return original;
+        const { width, height, data } = cleanPassageImage(context.getImageData(0, 0, canvas.width, canvas.height));
+        context.putImageData(new ImageData(data, width, height), 0, 0);
+        pass = 1;
+        return recognizeWithModel(canvas, combinedModel, false, PSM.AUTO);
+      });
+    }
+
+    if (mode === "handwritten") {
+      const source = canvas.getContext("2d");
+      let gridSpacing = 0;
+      if (source) {
+        const image = source.getImageData(0, 0, canvas.width, canvas.height);
+        const grid = detectGridPaper(image);
+        if (grid) {
+          gridSpacing = Math.min(grid.spacingX, grid.spacingY);
+          const { data, width, height } = isolatePenInk(image);
+          source.putImageData(new ImageData(data, width, height), 0, 0);
+        }
+      }
+      const angles = notebookRotationOptions(canvas.width, canvas.height, rotation);
+      const model = [...new Set(orderedModels)].join("+");
+      const results: (NotebookRotationResult & { reading: NotebookReading })[] = [];
+      totalPasses = angles.length;
+      for (const [index, angle] of angles.entries()) {
+        pass = index;
+        const page = angle === 0 ? canvas : rotatePhoto(canvas, angle);
+        try {
+          const { text, confidence, blocks } = await recognizeWithModel(page, model, true, PSM.SINGLE_BLOCK, true);
+          const pairs = parseNotebookPairs(text, translationFirst).length;
+          const score = scoreNotebookReading(text, confidence, translationFirst);
+          const tryColumns = score >= 0 && !pairs && orderedModels.length > 1;
+          const context = (gridSpacing > 0 || tryColumns) && page.getContext("2d");
+          const image = context ? context.getImageData(0, 0, page.width, page.height) : undefined;
+          const dashes = gridSpacing && image ? findNotebookDashLayout(image, gridSpacing) : undefined;
+          const dashRows = dashes ? readNotebookDashRows(dashes, blocks) : undefined;
+          const columns = dashRows && dashRows.length >= pairs && dashRows.some(({ first, second }) => first || second)
+            ? dashRows : tryColumns && image ? alignRecognizedVocabularyColumns(image, blocks) : undefined;
+          const reading = { rotation: angle, confidence, text: columns ? formatNotebookColumns(columns) : text.trim(),
+            ...(columns ? { columns: true } : {}) };
+          results.push({ angle, score, confidence, pairs, text, reading, alignedDashes: Boolean(dashes) });
+        } finally {
+          if (page !== canvas) page.width = page.height = 0;
+        }
+      }
+      const [best, ...alternatives] = chooseNotebookRotation(results);
+      // Landscape scans skip both sideways angles. Offer those after cycling through the cached readings.
+      const untried = angles.length === 2 ? [270, 90].map((step) => ((best.angle + step) % 360) as ScanRotation) : [];
+      return { layout: "notebook", ...best.reading, alternatives: alternatives.map(({ reading }) => reading), untried };
     }
 
     const context = canvas.getContext("2d");
@@ -125,10 +286,14 @@ export async function recognizeVocabulary(
       const isCyrillic = (model: string) => model === "bul" || model === "rus";
       const mixedColumn = isCyrillic(orderedModels[0]) === isCyrillic(orderedModels[1])
         ? undefined : isCyrillic(orderedModels[0]) ? 0 : 1;
-      const columns = await recognizeVocabularyColumns(image, recognizePart, (sheet, index, mixed) => {
-        const model = mixed ? `${orderedModels[index]}+${orderedModels[1 - index]}` : orderedModels[index];
+      const columns = await recognizeVocabularyColumns(image, (sheet, role, columnPass, columnCount) => {
+        pass = columnPass;
+        totalPasses = columnCount;
+        return recognizeWithModel(sheet, orderedModels[role], true);
+      }, (sheet, role, mixed) => {
+        const model = mixed ? `${orderedModels[role]}+${orderedModels[1 - role]}` : orderedModels[role];
         return recognizeWithModel(sheet, model, false, PSM.SINGLE_LINE);
-      }, mixedColumn);
+      }, mixedColumn, translationFirst);
       if (columns) return { layout: "columns", pairs: columns };
     }
     pass = 0;
@@ -174,14 +339,10 @@ export function parseScannedVocabulary(text: RecognizedVocabulary, mode: ScanMod
     const second = extractBracketNotes(raw.translations);
     const row = { ...raw, targetText: first.text, translations: second.text };
     if (compactTranslations) {
-      const choices = second.text.split(/,\s+/);
-      const isWord = (choice: string) => /^[\p{L}\p{M}]+(?:[-'’][\p{L}\p{M}]+)*$/u.test(choice);
-      const finalChoice = choices[choices.length - 1].split(" ");
-      // In a compact card list, repeated single-word choices can also precede a short phrase.
-      // Leave less clearly delimited phrases with their original commas for review.
-      const compactList = choices.every(isWord) || (choices.length >= 3 && choices.slice(0, -1).every(isWord) &&
-        finalChoice.length <= 3 && finalChoice.every(isWord));
-      if (compactList) row.translations = choices.join("; ");
+      // App word lists separate alternative translations with commas, so each one is its own answer.
+      // Bracketed notes were removed above, and a comma before a digit is a decimal separator.
+      const choices = second.text.split(/,(?!\d)/).map((choice) => choice.trim()).filter(Boolean);
+      if (choices.length > 1) row.translations = choices.join("; ");
     }
     const variants = splitScannedVariants(row, languages.targetLanguage, languages.baseLanguage);
     const targetNotes = scopedNotes(raw.targetText, variants.length);
@@ -193,7 +354,26 @@ export function parseScannedVocabulary(text: RecognizedVocabulary, mode: ScanMod
     });
   }
 
+  if (mode === "handwritten") {
+    const transcript = typeof text === "string" ? text : text.layout === "notebook" ? text.text : "";
+    const parseNotebook = typeof text !== "string" && text.layout === "notebook" && text.columns ? parseNotebookColumns : parseNotebookPairs;
+    const rows = parseNotebook(transcript, translationFirst);
+    const pairs = rows.length || typeof text !== "string" ? rows : parsePastedNotebookColumns(transcript, translationFirst);
+    return pairs.flatMap((row) => buildWords(row));
+  }
+
+  if (mode === "passage") {
+    const passage = typeof text === "string" ? text : text.layout === "notebook" ? text.text : text.pairs.map(({ first }) => first).join("\n");
+    const words = new Map<string, ScannedWord>();
+    for (const [targetText] of passage.matchAll(/\p{L}[\p{L}\p{M}]*(?:['’\u2010\u2011-]\p{L}[\p{L}\p{M}]*)*/gu)) {
+      const key = targetText.normalize("NFC").replace(/’/g, "'").replace(/[\u2010\u2011]/g, "-").toLocaleLowerCase(languages.targetLanguage);
+      if (!words.has(key)) words.set(key, { targetText, translations: "" });
+    }
+    return [...words.values()];
+  }
+
   if (typeof text !== "string") {
+    if (text.layout === "notebook") return [];
     return text.pairs.flatMap(({ first, second, firstClipped, secondClipped }) => {
       if (mode === "targetOnly") return buildWords({ targetText: first, translations: "" });
       const row: ScannedWord = translationFirst ? { targetText: second, translations: first } : { targetText: first, translations: second };

@@ -12,6 +12,12 @@ interface CardLine {
   right: number;
 }
 
+interface CardRow {
+  top: number;
+  bottom: number;
+  lines: CardLine[];
+}
+
 type RecognizeSheet = (sheet: HTMLCanvasElement, lineIndex: 0 | 1) => Promise<Page>;
 
 export async function recognizeVocabularyCards(source: ImageData, includeSecondLine: boolean, recognizeSheet: RecognizeSheet) {
@@ -88,7 +94,7 @@ async function recognizeCardLines(
   }
 }
 
-function findVocabularyCards({ width, height, data }: ImageData) {
+export function findVocabularyCards({ width, height, data }: Pick<ImageData, "width" | "height" | "data">) {
   const brightness = new Uint8Array(width * height);
   const histogram = new Uint32Array(256);
   for (let i = 0; i < brightness.length; i += 1) {
@@ -117,14 +123,11 @@ function findVocabularyCards({ width, height, data }: ImageData) {
   }
 
   const thinDividers = dividers.filter(({ start, end }) => end - start <= height * 0.025);
-  if (thinDividers.length < 3) return;
-  const gaps = thinDividers.slice(1).map((divider, i) => divider.start - thinDividers[i].start);
-  const sortedGaps = [...gaps].sort((a, b) => a - b);
-  const cardHeight = sortedGaps[Math.floor(sortedGaps.length / 2)];
-  const regularGaps = gaps.filter((gap) => Math.abs(gap - cardHeight) < cardHeight * 0.2);
-  if (cardHeight < 32 || regularGaps.length < Math.max(2, gaps.length * 0.75)) return;
+  const run = findCardDividerRun(thinDividers);
+  if (!run) return;
+  const { firstDivider, lastDivider, cardHeight } = run;
 
-  const middleDivider = thinDividers[Math.floor(thinDividers.length / 2)];
+  const middleDivider = thinDividers[Math.floor((firstDivider + lastDivider) / 2)];
   const dividerRow = Math.floor((middleDivider.start + middleDivider.end) / 2) * width;
   let left = middleLeft;
   let right = middleRight - 1;
@@ -160,7 +163,7 @@ function findVocabularyCards({ width, height, data }: ImageData) {
 
   // Turn light and muted lettering into dark ink while dropping saturated UI icons.
   const ink = new Uint8Array(width * height);
-  const rows: Array<{ top: number; lines: CardLine[] }> = [];
+  const rows: CardRow[] = [];
   for (let i = 0; i <= thinDividers.length; i += 1) {
     const top = i === 0 ? 0 : thinDividers[i - 1].end + 1;
     const bottom = i === thinDividers.length ? height : thinDividers[i].start;
@@ -196,22 +199,59 @@ function findVocabularyCards({ width, height, data }: ImageData) {
           right: Math.max(...bounds.map((row) => row.right)) + 1
         };
       });
-    rows.push({ top, lines });
+    rows.push({ top, bottom, lines });
   }
 
   // Require repeated, aligned text pairs before using the card layout for OCR.
-  const isPair = ({ lines }: { lines: CardLine[] }) => lines.length === 2 &&
+  const isPair = ({ lines }: CardRow) => lines.length === 2 &&
     Math.abs(lines[0].left - lines[1].left) <= cardHeight * 0.12 &&
     lines[1].top - lines[0].top < cardHeight / 2;
-  const interior = rows.slice(1, -1);
-  if (!interior.every(isPair)) return;
+  let firstCard = firstDivider + 1;
+  let lastCard = lastDivider;
+  // A toolbar can have the same height as a card. Keep only paired rows at the ends of the run.
+  while (firstCard <= lastCard && !isPair(rows[firstCard])) firstCard += 1;
+  while (lastCard >= firstCard && !isPair(rows[lastCard])) lastCard -= 1;
+  if (lastCard - firstCard < 1) return;
+  const runRows = rows.slice(firstCard, lastCard + 1);
+  if (!runRows.every(isPair)) return;
 
-  const firstLineOffset = interior.reduce((sum, row) => sum + row.lines[0].top - row.top, 0) / interior.length;
-  const isTitleAtEnd = ({ top, lines }: typeof rows[number]) => lines.length === 1 &&
-    Math.abs(lines[0].top - top - firstLineOffset) < cardHeight * 0.1;
-  const cards = rows.filter((row, i) => isPair(row) || (i === rows.length - 1 && isTitleAtEnd(row)))
-    .map(({ lines }) => lines);
+  const firstLineOffset = runRows.reduce((sum, row) => sum + row.lines[0].top - row.top, 0) / runRows.length;
+  const secondLineOffset = runRows.reduce((sum, row) => sum + row.lines[1].top - row.top, 0) / runRows.length;
+  const firstLineLeft = runRows.reduce((sum, row) => sum + row.lines[0].left, 0) / runRows.length;
+  const matchesTitle = ({ top, lines: [title] }: CardRow, croppedTop = false) => title &&
+    Math.abs(title.left - firstLineLeft) <= cardHeight * 0.12 &&
+    (croppedTop || Math.abs(title.top - top - firstLineOffset) < cardHeight * 0.1);
+
+  // A complete card can be taller than its neighbours or start at the screenshot edge.
+  while (firstCard > 0 && isPair(rows[firstCard - 1]) && matchesTitle(rows[firstCard - 1], firstCard === 1)) firstCard -= 1;
+  while (lastCard + 1 < rows.length && isPair(rows[lastCard + 1]) && matchesTitle(rows[lastCard + 1])) lastCard += 1;
+  const cards = rows.slice(firstCard, lastCard + 1).map(({ lines }) => lines);
+  const trailing = rows[lastCard + 1];
+  if (trailing?.lines.length === 1 && matchesTitle(trailing) && trailing.bottom - trailing.top < secondLineOffset + cardHeight * 0.12) {
+    cards.push(trailing.lines);
+  }
   return { cards, ink, cardHeight };
+}
+
+function findCardDividerRun(dividers: Span[]) {
+  const gaps = dividers.slice(1).map(({ start }, index) => start - dividers[index].start);
+  let firstDivider = 0;
+  let lastDivider = 0;
+  // Toolbars and the navigation bar can add dividers outside the equally spaced list.
+  for (let first = 0; first < gaps.length; first += 1) {
+    const gap = gaps[first];
+    if (gap < 32) continue;
+    let last = first + 1;
+    while (last < gaps.length && Math.abs(gaps[last] - gap) < gap * 0.2) last += 1;
+    if (last - first > lastDivider - firstDivider) {
+      firstDivider = first;
+      lastDivider = last;
+    }
+  }
+  if (lastDivider - firstDivider < 2) return;
+  const orderedGaps = gaps.slice(firstDivider, lastDivider).sort((a, b) => a - b);
+  const cardHeight = orderedGaps[Math.floor(orderedGaps.length / 2)];
+  return { firstDivider, lastDivider, cardHeight };
 }
 
 function isColorful(data: Uint8ClampedArray, offset: number) {
