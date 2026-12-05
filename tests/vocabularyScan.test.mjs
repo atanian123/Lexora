@@ -29,7 +29,7 @@ function parsedPairs(pairs, translationFirst = false, layout = "columns") {
   return parseScannedVocabulary({ layout, pairs }, "paired", translationFirst, languages);
 }
 
-function darkVocabularyScreenshot(background = 24) {
+function vocabularyScreenshot(light = false) {
   const width = 360;
   const height = 520;
   const data = new Uint8ClampedArray(width * height * 4);
@@ -40,22 +40,22 @@ function darkVocabularyScreenshot(background = 24) {
     }
   }
   function divider(top) {
-    block(16, top, 344, top + 2, [61, 65, 69]);
+    block(16, top, 344, top + 2, light ? [228, 228, 228] : [61, 65, 69]);
   }
   function text(top, withTranslation = true, left = 76) {
-    block(left, top, left + 84, top + 14, [235, 240, 244]);
-    if (withTranslation) block(left, top + 31, left + 57, top + 42, [61, 65, 69]);
+    block(left, top, left + 84, top + 14, light ? [67, 67, 67] : [235, 240, 244]);
+    if (withTranslation) block(left, top + 31, left + 57, top + 42, light ? [173, 173, 173] : [61, 65, 69]);
   }
   function icons(top) {
     block(32, top, 52, top + 20, [22, 160, 224]);
     block(317, top + 6, 327, top + 16, [217, 73, 75]);
   }
-  block(0, 0, width, height, [background, background, background]);
+  block(0, 0, width, height, light ? [253, 253, 253] : [24, 24, 24]);
   return { width, height, data, divider, text, icons };
 }
 
 test("reads dark vocabulary cards between uneven toolbar and navigation dividers", () => {
-  const screenshot = darkVocabularyScreenshot();
+  const screenshot = vocabularyScreenshot();
   for (const y of [19, 48, 97, 185, 273, 361, 410]) screenshot.divider(y);
   screenshot.text(58, false, 33);
   screenshot.text(432);
@@ -77,22 +77,49 @@ test("reads dark vocabulary cards between uneven toolbar and navigation dividers
 });
 
 test("retains complete edge cards on a tightly cropped screenshot", () => {
-  const screenshot = darkVocabularyScreenshot();
+  const screenshot = vocabularyScreenshot();
   for (const y of [90, 178, 266]) screenshot.divider(y);
   for (const y of [20, 110, 198, 286]) screenshot.text(y);
   const layout = findVocabularyCards(screenshot);
   assert.deepEqual(layout.cards.map((lines) => lines.map(({ top }) => top)), [[20, 51], [110, 141], [198, 229], [286, 317]]);
 });
 
+test("separates light screenshot terms from muted translations and colored controls", () => {
+  const screenshot = vocabularyScreenshot(true);
+  for (const y of [10, 98, 186, 274, 362, 450]) screenshot.divider(y);
+  for (const y of [33, 121, 209, 297, 385]) {
+    screenshot.text(y);
+    screenshot.icons(y + 8);
+  }
+  const layout = findVocabularyCards(screenshot);
+  assert.deepEqual(layout?.cards.map((lines) => lines.map(({ top, left }) => [top, left])), [
+    [[33, 76], [64, 76]], [[121, 76], [152, 76]], [[209, 76], [240, 76]],
+    [[297, 76], [328, 76]], [[385, 76], [416, 76]]
+  ]);
+  assert.ok(layout.ink[65 * screenshot.width + 77] > 0);
+  assert.equal(layout.ink[43 * screenshot.width + 34], 0);
+  assert.equal(layout.ink[51 * screenshot.width + 320], 0);
+});
+
+test("ignores colorful footer buttons and isolated controls on light screens", () => {
+  const screenshot = vocabularyScreenshot(true);
+  for (const y of [10, 98, 186, 274, 362, 450]) screenshot.divider(y);
+  for (const y of [33, 121, 209, 297, 385]) screenshot.text(y);
+  screenshot.icons(475);
+  assert.equal(findVocabularyCards(screenshot)?.cards.length, undefined);
+  screenshot.icons(129);
+  assert.equal(findVocabularyCards(screenshot)?.cards.length, undefined);
+});
+
 test("keeps adjacent aligned cards across a taller row", () => {
-  const screenshot = darkVocabularyScreenshot();
+  const screenshot = vocabularyScreenshot();
   for (const y of [30, 118, 206, 326, 414, 502]) screenshot.divider(y);
   for (const y of [50, 138, 226, 346, 434]) screenshot.text(y);
   assert.deepEqual(findVocabularyCards(screenshot).cards.map((lines) => lines[0].top), [50, 138, 226, 346, 434]);
 });
 
 test("skips toolbar bands that happen to have the same height as the cards", () => {
-  const screenshot = darkVocabularyScreenshot();
+  const screenshot = vocabularyScreenshot();
   for (const y of [30, 118, 206, 294, 382, 470]) screenshot.divider(y);
   screenshot.text(50, false);
   for (const y of [138, 226, 314]) screenshot.text(y);
@@ -101,25 +128,25 @@ test("skips toolbar bands that happen to have the same height as the cards", () 
 });
 
 test("ignores a label beneath the last vocabulary card when there is room for a second line", () => {
-  const screenshot = darkVocabularyScreenshot();
+  const screenshot = vocabularyScreenshot();
   for (const y of [97, 185, 273, 361]) screenshot.divider(y);
   for (const y of [117, 205, 293]) screenshot.text(y);
   screenshot.text(381, false);
   assert.deepEqual(findVocabularyCards(screenshot).cards.map((lines) => lines[0].top), [117, 205, 293]);
 });
 
-test("rejects bright pages, irregular dividers, and lists without aligned pairs", () => {
-  const light = darkVocabularyScreenshot(240);
+test("rejects ruled light pages, irregular dividers, and lists without aligned pairs", () => {
+  const light = vocabularyScreenshot(true);
   for (const y of [97, 185, 273, 361]) light.divider(y);
   for (const y of [117, 205, 293]) light.text(y);
   assert.equal(findVocabularyCards(light), undefined);
 
-  const irregular = darkVocabularyScreenshot();
+  const irregular = vocabularyScreenshot();
   for (const y of [97, 160, 242, 352]) irregular.divider(y);
   for (const y of [117, 180, 262]) irregular.text(y);
   assert.equal(findVocabularyCards(irregular), undefined);
 
-  const unpaired = darkVocabularyScreenshot();
+  const unpaired = vocabularyScreenshot();
   for (const y of [97, 185, 273, 361]) unpaired.divider(y);
   for (const y of [117, 205, 293]) unpaired.text(y, y !== 205);
   assert.equal(findVocabularyCards(unpaired), undefined);

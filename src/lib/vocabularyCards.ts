@@ -107,19 +107,20 @@ export function findVocabularyCards({ width, height, data }: Pick<ImageData, "wi
   const background = histogram.indexOf(Math.max(...histogram));
   const backgroundPixels = histogram.slice(Math.max(0, background - 8), background + 9)
     .reduce((total, count) => total + count, 0);
-  // The high-contrast card pass is for screenshots with a largely flat dark background.
-  if (background > 100 || backgroundPixels < brightness.length / 2) return;
+  const light = background >= 200;
+  if ((!light && background > 100) || backgroundPixels < brightness.length / 2) return;
+  const contrastAt = (index: number) => light ? background - brightness[index] : brightness[index] - background;
 
   const dividers: Span[] = [];
   const middleLeft = Math.floor(width * 0.2);
   const middleRight = Math.ceil(width * 0.8);
-  const dividerThreshold = background + 18;
+  const dividerThreshold = 18;
   for (let y = 0; y < height; y += 1) {
-    let brightPixels = 0;
+    let dividerPixels = 0;
     for (let x = middleLeft; x < middleRight; x += 1) {
-      if (brightness[y * width + x] >= dividerThreshold) brightPixels += 1;
+      if (contrastAt(y * width + x) >= dividerThreshold) dividerPixels += 1;
     }
-    if (brightPixels >= (middleRight - middleLeft) * 0.95) addToSpans(dividers, y, 0);
+    if (dividerPixels >= (middleRight - middleLeft) * 0.95) addToSpans(dividers, y, 0);
   }
 
   const thinDividers = dividers.filter(({ start, end }) => end - start <= height * 0.025);
@@ -131,8 +132,8 @@ export function findVocabularyCards({ width, height, data }: Pick<ImageData, "wi
   const dividerRow = Math.floor((middleDivider.start + middleDivider.end) / 2) * width;
   let left = middleLeft;
   let right = middleRight - 1;
-  while (left > 0 && brightness[dividerRow + left - 1] >= dividerThreshold) left -= 1;
-  while (right < width - 1 && brightness[dividerRow + right + 1] >= dividerThreshold) right += 1;
+  while (left > 0 && contrastAt(dividerRow + left - 1) >= dividerThreshold) left -= 1;
+  while (right < width - 1 && contrastAt(dividerRow + right + 1) >= dividerThreshold) right += 1;
   const inset = Math.max(3, Math.round(cardHeight * 0.055));
   left += inset;
   right -= inset;
@@ -140,28 +141,47 @@ export function findVocabularyCards({ width, height, data }: Pick<ImageData, "wi
   // Repeated colored controls can leave gray antialiasing on their edges.
   // Exclude their columns near the sides as well as the colored pixels themselves.
   const colorColumns = new Uint16Array(width);
-  for (let y = 0; y < height; y += 1) {
+  const controlColumns = new Uint16Array(width);
+  function markControls(top: number, bottom: number, minimumColor: number) {
+    for (let y = top; y < bottom; y += 1) {
+      for (let x = left; x <= right; x += 1) {
+        const index = y * width + x;
+        if (contrastAt(index) >= 35 && isColorful(data, index * 4)) colorColumns[x] += 1;
+      }
+    }
     for (let x = left; x <= right; x += 1) {
-      const index = y * width + x;
-      if (brightness[index] >= background + 35 && isColorful(data, index * 4)) colorColumns[x] += 1;
+      if (colorColumns[x] >= minimumColor) controlColumns[x] += 1;
+      colorColumns[x] = 0;
     }
   }
+  // On light screens, require the same side control in multiple cards. A toolbar or footer can have color too.
+  if (light) {
+    for (let i = firstDivider + 1; i <= lastDivider; i += 1) {
+      markControls(thinDividers[i - 1].end + 1, thinDividers[i].start, Math.max(3, cardHeight * 0.04));
+    }
+  } else {
+    markControls(0, height, Math.max(3, height * 0.015));
+  }
   const iconPadding = Math.max(3, Math.round(cardHeight * 0.04));
-  const minimumColor = Math.max(3, height * 0.015);
+  const minimumControlRows = light ? 2 : 1;
+  let hasSideControl = false;
   for (let x = middleLeft - 1; x >= left; x -= 1) {
-    if (colorColumns[x] >= minimumColor) {
+    if (controlColumns[x] >= minimumControlRows) {
+      hasSideControl = true;
       left = Math.min(middleLeft, x + iconPadding);
       break;
     }
   }
   for (let x = middleRight; x <= right; x += 1) {
-    if (colorColumns[x] >= minimumColor) {
+    if (controlColumns[x] >= minimumControlRows) {
+      hasSideControl = true;
       right = Math.max(middleRight - 1, x - iconPadding);
       break;
     }
   }
+  if (light && !hasSideControl) return;
 
-  // Turn light and muted lettering into dark ink while dropping saturated UI icons.
+  // Normalize both text lines to dark ink and drop saturated UI icons.
   const ink = new Uint8Array(width * height);
   const rows: CardRow[] = [];
   for (let i = 0; i <= thinDividers.length; i += 1) {
@@ -175,7 +195,7 @@ export function findVocabularyCards({ width, height, data }: Pick<ImageData, "wi
       let last = left;
       for (let x = left; x <= right; x += 1) {
         const index = y * width + x;
-        const contrast = brightness[index] - background;
+        const contrast = contrastAt(index);
         if (contrast < 16) continue;
         if (isColorful(data, index * 4)) continue;
         ink[index] = Math.min(255, (contrast - 12) * 5);
