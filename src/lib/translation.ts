@@ -1,5 +1,5 @@
 import type { LanguageCode, TranslationResult, TranslationUsage } from "../types";
-import { myMemoryDailyLimit } from "./constants";
+import { translationDailyLimit } from "./constants";
 import { db } from "./db";
 import { localDateKey, nowIso } from "./ids";
 import { normalizeSegment } from "./vocabulary";
@@ -150,7 +150,52 @@ function findScanResult(
   return best && { text: best.text, confidence: best.confidence };
 }
 
-export const activeTranslationProvider = new MyMemoryProvider();
+export class WorkerProvider implements TranslationProvider {
+  name = "workers-ai";
+
+  constructor(private endpoint: string) {}
+
+  isAvailable() {
+    return typeof navigator === "undefined" || navigator.onLine;
+  }
+
+  private async lookup(text: string, from: LanguageCode, to: LanguageCode, signal?: AbortSignal, translations?: string[]) {
+    const timeout = AbortSignal.timeout(15_000);
+    const response = await fetch(this.endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, from, to, translations }),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      credentials: "omit",
+      referrerPolicy: "no-referrer"
+    });
+    if (!response.ok) throw new Error("language-unavailable");
+    const { values } = await response.json();
+    if (!Array.isArray(values)) throw new Error("language-unavailable");
+    return values.filter((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  }
+
+  async translate(text: string, from: LanguageCode, to: LanguageCode, options?: TranslationOptions) {
+    const values = await this.lookup(text, from, to, options?.signal);
+    return values.filter((value) => !options?.forAutoFill || normalizeSegment(value) !== normalizeSegment(text))
+      .map((value) => ({ text: value, source: this.name, confidence: 0 }));
+  }
+
+  async clues(text: string, translations: string[], from: LanguageCode, to: LanguageCode, signal: AbortSignal) {
+    return this.lookup(text, from, to, signal, translations);
+  }
+}
+
+const endpoint = import.meta.env.VITE_LANGUAGE_ENDPOINT?.trim();
+export const activeTranslationProvider = endpoint ? new WorkerProvider(endpoint) : new MyMemoryProvider();
+export const canSuggestClues = activeTranslationProvider instanceof WorkerProvider;
+
+export async function fetchMeaningClues(
+  text: string, translations: string[], from: LanguageCode, to: LanguageCode, signal: AbortSignal
+) {
+  if (!(activeTranslationProvider instanceof WorkerProvider) || !activeTranslationProvider.isAvailable()) return [];
+  return activeTranslationProvider.clues(text, translations, from, to, signal);
+}
 
 export async function getTodayTranslationUsage(): Promise<TranslationUsage> {
   const date = localDateKey();
@@ -182,7 +227,7 @@ export async function fetchTranslationSuggestions(
   await db.transaction("rw", db.translationUsage, async () => {
     const usage = await getTodayTranslationUsage();
     options?.signal?.throwIfAborted();
-    if (usage.count >= myMemoryDailyLimit) throw new Error("daily-limit");
+    if (usage.count >= translationDailyLimit) throw new Error("daily-limit");
     await db.translationUsage.put({ ...usage, count: usage.count + 1, updatedAt: nowIso() });
   });
   return activeTranslationProvider.translate(text, from, to, options);

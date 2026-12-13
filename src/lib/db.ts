@@ -1,4 +1,5 @@
 import Dexie, { type Table } from "dexie";
+import { wordDeckIds } from "./vocabulary";
 import {
   type CardDirection,
   type CardState,
@@ -353,10 +354,6 @@ export async function deleteDeckWithWords(deckId: string, mode: "delete" | "reas
       );
     }
   });
-}
-
-function wordDeckIds(word: WordEntry): string[] {
-  return Array.from(new Set([...(word.deckIds ?? []), word.deckId].filter(Boolean)));
 }
 
 export async function deleteLearningSetup(setupId: string): Promise<void> {

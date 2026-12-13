@@ -7,7 +7,7 @@ import { cardDirections, localizedLanguageName } from "../lib/constants";
 import { createInitialCardState, db } from "../lib/db";
 import { createId, nowIso } from "../lib/ids";
 import { fetchScanTranslation, fetchTranslationSuggestions } from "../lib/translation";
-import { findDuplicateVocabularyRows, normalizeDuplicateText, scanEntryContent, splitTranslations, vocabularyIdentity, type VocabularyIdentity } from "../lib/vocabulary";
+import { findDuplicateVocabularyRows, normalizeDuplicateText, scanEntryContent, splitTranslations, vocabularyIdentitiesMatch, vocabularyIdentity, wordDeckIds } from "../lib/vocabulary";
 import type { NotebookScan, ScanMode, ScanRotation, ScannedWord } from "../lib/vocabularyScan";
 import type { Deck, LearningSetup, WordEntry } from "../types";
 import { AppSelect } from "./AppSelect";
@@ -40,9 +40,10 @@ function ScanChoice({ name, value, selected, onSelect, children }: {
  * The Scan photo panel of the Add words dialog. The dialog keeps it mounted while it is open,
  * so the photo, reviewed rows, mode and deck survive switching to the Type tab and back.
  */
-export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimitReached, onRefresh, onSavingChange, onImported }: {
+export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimitReached, onEditSaved, onRefresh, onSavingChange, onImported }: {
   setup: LearningSetup;
   translationLimitReached: boolean;
+  onEditSaved: (word: WordEntry) => void;
   decks: Deck[];
   defaultDeckId: string;
   onRefresh: () => Promise<void>;
@@ -70,7 +71,7 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
   const [rowLookup, setRowLookup] = useState<{ id: string; error?: string }>();
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
-  const [saved, setSaved] = useState<VocabularyIdentity[]>([]);
+  const [saved, setSaved] = useState<WordEntry[]>([]);
   const translatingRow = rowLookup && !rowLookup.error ? rowLookup.id : undefined;
   const busy = reading !== null || translating !== undefined || saving || translatingRow !== undefined;
   const paired = mode === "paired" || mode === "handwritten";
@@ -85,10 +86,7 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
   const hasRows = rows !== null;
   useEffect(() => {
     if (!hasRows) return;
-    const library = liveQuery(async () => {
-      const words = await db.words.where("learningSetupId").equals(setup.id).toArray();
-      return words.map(vocabularyIdentity);
-    }).subscribe({
+    const library = liveQuery(() => db.words.where("learningSetupId").equals(setup.id).toArray()).subscribe({
       next: setSaved,
       error: () => setSaved([])
     });
@@ -96,7 +94,8 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
   }, [hasRows, setup.id]);
 
   // Rows that will be skipped: already saved, or repeating an earlier row in this list.
-  const skipped = useMemo(() => findDuplicateVocabularyRows(rows ?? [], saved), [rows, saved]);
+  const savedEntries = useMemo(() => saved.map((word) => ({ ...vocabularyIdentity(word), word })), [saved]);
+  const skipped = useMemo(() => findDuplicateVocabularyRows(rows ?? [], savedEntries), [rows, savedEntries]);
   const importable = (rows?.length ?? 0) - skipped.size;
   // Skipped rows are never imported, so a missing translation there doesn't block the import.
   const incomplete = rows?.some(
@@ -318,22 +317,21 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
 
     setSaving(true);
     setMessage("");
-    let result: { count: number | null; saved: VocabularyIdentity[] };
+    let result: { count: number | null; saved: WordEntry[] };
     try {
       result = await db.transaction("rw", db.decks, db.words, db.cards, async () => {
         const deck = await db.decks.get(destination);
         if (!deck || deck.learningSetupId !== setup.id) throw new Error("Destination deck is no longer available.");
 
         const existing = await db.words.where("learningSetupId").equals(setup.id).toArray();
-        const saved = existing.map(vocabularyIdentity);
-        const duplicates = findDuplicateVocabularyRows(rows, saved);
+        const duplicates = findDuplicateVocabularyRows(rows, existing.map(vocabularyIdentity));
         const timestamp = nowIso();
         const additions: WordEntry[] = [];
         for (const [index, row] of rows.entries()) {
           if (duplicates.has(index)) continue;
           const content = scanEntryContent(row);
           // A row can become importable after its saved duplicate is deleted elsewhere.
-          if (!content.targetText || !content.translations.length) return { count: null, saved };
+          if (!content.targetText || !content.translations.length) return { count: null, saved: existing };
           additions.push({
             id: createId("word"),
             profileId: setup.profileId,
@@ -349,7 +347,7 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
           await db.words.bulkAdd(additions);
           await db.cards.bulkAdd(additions.flatMap((word) => cardDirections.map((direction) => createInitialCardState(word, direction, timestamp))));
         }
-        return { count: additions.length, saved };
+        return { count: additions.length, saved: existing };
       });
     } catch {
       setMessage(t("scan.saveFailed"));
@@ -486,6 +484,8 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
             <ol className="scan-list">
               {rows.map((row, index) => {
                 const isSkipped = skipped.has(index);
+                const identity = isSkipped ? vocabularyIdentity(row) : undefined;
+                const matches = identity ? savedEntries.filter((entry) => vocabularyIdentitiesMatch(identity, entry)) : [];
                 const missingTarget = !isSkipped && !row.targetText.trim();
                 const missing = !isSkipped && splitTranslations(row.translations).length === 0;
                 const targetClipped = !isSkipped && row.targetClipped;
@@ -562,6 +562,16 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimi
                         </label>
                       ) : null}
                       {isSkipped ? <span className="scan-row-note">{t("scan.alreadySaved")}</span> : null}
+                      {matches.map(({ word }) => (
+                        <div key={word.id} className="app-subpanel grid min-w-0 gap-1 break-words p-2 text-sm">
+                          <span lang={setup.baseLanguage}>{word.translations.join("; ")}</span>
+                          {word.notes ? <span className="app-muted">{word.notes}</span> : null}
+                          <span className="app-muted">{t("nav.decks")} · {decks.filter((deck) => wordDeckIds(word).includes(deck.id)).map((deck) => deck.name).join(", ")}</span>
+                          <button type="button" className="text-button w-fit" disabled={busy} onClick={() => onEditSaved(word)}>
+                            {t("library.updateExisting")}
+                          </button>
+                        </div>
+                      ))}
                     </div>
                     <button
                       className="scan-row-remove"

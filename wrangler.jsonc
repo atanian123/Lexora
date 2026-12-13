@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "lexora-language",
+  "main": "worker/language.mjs",
+  "compatibility_date": "2026-12-08",
+  "workers_dev": true,
+  "preview_urls": false,
+  "ai": { "binding": "AI" },
+  "ratelimits": [
+    { "name": "LOOKUPS", "namespace_id": "482901", "simple": { "limit": 75, "period": 60 } }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://atanian123.github.io,http://localhost:5173,http://localhost:4173"
+  }
+}

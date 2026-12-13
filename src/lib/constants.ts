@@ -40,7 +40,8 @@ export const cardDirections: CardDirection[] = ["target-base", "base-target"];
 
 export const ratings: ReviewRating[] = ["again", "hard", "good", "easy"];
 
-export const myMemoryDailyLimit = 500;
+// Per-device guardrail, independent of the provider's shared account limits.
+export const translationDailyLimit = 500;
 
 export const activeProfileStorageKey = "lexora.activeProfileId";
 

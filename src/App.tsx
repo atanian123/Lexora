@@ -53,7 +53,7 @@ import {
   defaultDeckNames,
   languageNames,
   localizedLanguageName,
-  myMemoryDailyLimit,
+  translationDailyLimit,
   ratings
 } from "./lib/constants";
 import {
@@ -86,7 +86,9 @@ import { LanguageBackdrop } from "./components/LanguageBackdrop";
 import { Modal } from "./components/Modal";
 import { FlagIcon, HeaderSelect, Label, NavButton } from "./components/ui";
 import { VocabularyScanner } from "./components/VocabularyScanner";
-import { splitTranslations, vocabularyIdentitiesMatch, vocabularyIdentity } from "./lib/vocabulary";
+import { ClueSuggestion, showCaptureNotes } from "./components/ClueSuggestion";
+import { existingWordDraft, groupMeanings, meaningNote, needsMeaningNote, normalizeDuplicateText, practiceMeaning, reviseMeaning, splitTranslations,
+  vocabularyAdditions, vocabularyIdentity, wordDeckIds } from "./lib/vocabulary";
 import {
   accentKeys,
   addDays,
@@ -118,6 +120,7 @@ const studyOutcomes = {
 
 interface WordFormState {
   id?: string;
+  suggestedClue?: boolean;
   targetText: string;
   translations: string;
   notes: string;
@@ -127,6 +130,8 @@ interface WordFormState {
 interface StudyCard {
   card: CardState;
   word: WordEntry;
+  clue?: string;
+  alternatives?: string[];
 }
 
 interface SessionState {
@@ -1061,6 +1066,8 @@ function StudyView({
       await ensureCardsForWords(activePairWords);
       const latestCards = await db.cards.where("learningSetupId").equals(setup.id).toArray();
       const scopedWords = filterWordsByScope(activePairWords, scope);
+      // Include meanings outside the selected deck and those not due yet.
+      const meanings = groupMeanings(activePairWords);
       const wordMap = new Map(scopedWords.map((word) => [word.id, word]));
       const directions = direction === "mixed" ? cardDirections : [direction];
       const startedAt = new Date();
@@ -1069,7 +1076,10 @@ function StudyView({
           .filter((card) => wordMap.has(card.wordId))
           .filter((card) => (onlyCardIds ? onlyCardIds.has(card.id) : directions.includes(card.direction)))
           .filter((card) => includeFuture || onlyCardIds || new Date(card.due) <= startedAt)
-          .map((card) => ({ card, word: wordMap.get(card.wordId)! }))
+          .map((card) => {
+            const word = wordMap.get(card.wordId)!;
+            return { card, word, ...practiceMeaning(word, meanings.get(vocabularyIdentity(word).term) ?? []) };
+          })
       );
       const [current, ...rest] = queue;
       setScheduleError(false);
@@ -1430,7 +1440,14 @@ function StudyView({
                     {session.current.card.reviewCount === 0 ? t("common.new") : t("ui.review")}
                   </span>
                 </div>
-                <p className="study-prompt" lang={promptLanguage}>{prompt}</p>
+                <div className="grid min-w-0 gap-2 text-center">
+                  <p className="study-prompt" lang={promptLanguage}>{prompt}</p>
+                  {session.current.clue ? (
+                    <p className="app-muted text-sm font-medium wrap-anywhere" id={`${answerId}-clue`}>
+                      {session.current.clue}
+                    </p>
+                  ) : null}
+                </div>
                 {speechAvailable ? (
                   <button
                     className="study-speak"
@@ -1533,6 +1550,7 @@ function StudyView({
               <input
                 id={answerId}
                 className="app-input study-answer-input"
+                aria-describedby={session.current.clue ? `${answerId}-clue` : undefined}
                 onFocus={() => setTyping(true)}
                 onBlur={() => setTyping(false)}
                 value={session.answer}
@@ -1805,6 +1823,8 @@ function LibraryView({
   const [editForm, setEditForm] = useState<WordFormState>({ ...emptyWordForm });
   const [editDeckIds, setEditDeckIds] = useState<string[]>([]);
   const [editFormSubmitted, setEditFormSubmitted] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editFailed, setEditFailed] = useState(false);
   const [suggestions, setSuggestions] = useState<TranslationResult[]>([]);
   const [fetching, setFetching] = useState(false);
   const [lastAutoSuggestedText, setLastAutoSuggestedText] = useState("");
@@ -1815,19 +1835,29 @@ function LibraryView({
   const [wordFormSubmitted, setWordFormSubmitted] = useState(false);
   const [lastAdded, setLastAdded] = useState<{ word: string; deck: string } | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
-  const translationLimitReached = (usage?.count ?? 0) >= myMemoryDailyLimit;
+  const translationLimitReached = (usage?.count ?? 0) >= translationDailyLimit;
   const translationCount = usage?.count ?? 0;
-  const translationRemaining = Math.max(0, myMemoryDailyLimit - translationCount);
-  const translationQuotaPercent = Math.min(100, Math.round((translationCount / myMemoryDailyLimit) * 100));
-  const wordIdentities = useMemo(() => words.map((word) => ({ word, identity: vocabularyIdentity(word) })), [words]);
-  const duplicateWord = useMemo(() => {
-    const candidate = vocabularyIdentity(form);
-    if (!candidate.term) {
-      return undefined;
-    }
+  const translationRemaining = Math.max(0, translationDailyLimit - translationCount);
+  const meanings = useMemo(() => groupMeanings(words), [words]);
+  const [existingDraft, setExistingDraft] = useState<{ id: string; translations: string; deckId: string }>();
+  const [separateEntry, setSeparateEntry] = useState(false);
+  const matches = meanings.get(vocabularyIdentity(form).term) ?? [];
+  const noteRequired = separateEntry && matches.length > 0;
+  const showNotes = showCaptureNotes(form, noteRequired, notesOpen, suggestions.length);
+  const noteConflict = noteRequired && needsMeaningNote(form.notes, matches);
+  const duplicateWord = matches[0];
+  const existing = separateEntry ? undefined : (matches.find((word) => word.id === existingDraft?.id) ?? duplicateWord);
+  const assigned = existing ? wordDeckIds(existing) : [];
+  const availableDecks = decks.filter((deck) => !assigned.includes(deck.id));
+  const draft = existing && (existingDraft?.id === existing.id ? existingDraft : existingWordDraft(existing));
+  const translationsValue = draft?.translations ?? form.translations;
+  const extraDeck = availableDecks.find((deck) => deck.id === draft?.deckId)?.id ?? "";
+  const additions = existing && vocabularyAdditions(existing, translationsValue, extraDeck);
 
-    return wordIdentities.find(({ identity }) => vocabularyIdentitiesMatch(identity, candidate))?.word;
-  }, [form, wordIdentities]);
+  function changeTranslations(translations: string) {
+    if (draft) setExistingDraft({ ...draft, translations });
+    else setForm(reviseMeaning(form, { translations }));
+  }
 
   useEffect(() => {
     if (!decks.some((deck) => deck.id === form.deckId)) {
@@ -1839,6 +1869,7 @@ function LibraryView({
     const text = form.targetText.trim();
     if (
       captureDialog !== "word" ||
+      existing ||
       text.length < 2 ||
       form.translations.trim() ||
       fetching ||
@@ -1853,7 +1884,7 @@ function LibraryView({
     }, 800);
 
     return () => window.clearTimeout(timeoutId);
-  }, [captureDialog, fetching, form.targetText, form.translations, lastAutoSuggestedText, translationLimitReached]);
+  }, [captureDialog, existing, fetching, form.targetText, form.translations, lastAutoSuggestedText, translationLimitReached]);
 
   useEffect(() => () => suggestionRequest.current?.abort(), []);
 
@@ -1913,17 +1944,13 @@ function LibraryView({
     return groups.filter((group) => group.words.length > 0);
   }, [t, visibleWords]);
   const targetMissing = wordFormSubmitted && !form.targetText.trim();
-  const translationsMissing = wordFormSubmitted && splitTranslations(form.translations).length === 0;
+  const translationsMissing = wordFormSubmitted && !existing && splitTranslations(form.translations).length === 0;
   const editTargetMissing = editFormSubmitted && !editForm.targetText.trim();
   const editTranslationsMissing = editFormSubmitted && splitTranslations(editForm.translations).length === 0;
-  const editDuplicateWord = useMemo(() => {
-    const candidate = vocabularyIdentity(editForm);
-    if (!candidate.term || !editingWord) {
-      return undefined;
-    }
-
-    return wordIdentities.find(({ word, identity }) => word.id !== editingWord.id && vocabularyIdentitiesMatch(identity, candidate))?.word;
-  }, [editForm, editingWord, wordIdentities]);
+  const editTerm = vocabularyIdentity(editForm).term;
+  const editOthers = (meanings.get(editTerm) ?? []).filter((word) => word.id !== editingWord?.id);
+  const repairing = editingWord !== null && vocabularyIdentity(editingWord).term === editTerm;
+  const editConflict = needsMeaningNote(editForm.notes, editOthers, repairing);
 
   useEffect(() => {
     setVisibleCount(libraryPageSize);
@@ -1955,8 +1982,10 @@ function LibraryView({
       if (controller.signal.aborted) return;
       setLastAutoSuggestedText(targetText);
       if (!automatic) {
-        setWordStatus(t(error instanceof Error && error.message === "daily-limit" ? "status.limitReached" : "status.offline"));
+        setWordStatus(t(error instanceof Error && error.message === "daily-limit" ? "status.limitReached" :
+          error instanceof Error && error.message === "offline" ? "status.offline" : "scan.translationFailed"));
       }
+      void onRefresh();
     } finally {
       if (suggestionRequest.current === controller) {
         suggestionRequest.current = null;
@@ -1969,46 +1998,54 @@ function LibraryView({
     event.preventDefault();
     if (savingWord) return;
     setWordFormSubmitted(true);
-    const translations = splitTranslations(form.translations);
-    if (!form.targetText.trim() || translations.length === 0 || !form.deckId) {
+    const translations = splitTranslations(translationsValue);
+    if (!form.targetText.trim() || (!existing && (!translations.length || !form.deckId))) {
       return;
     }
+    if (noteConflict || (existing && !additions)) return;
 
     setSavingWord(true);
     setWordStatus("");
     try {
-      if (duplicateWord) {
-        const addDuplicate = await confirm({
-          title: t("library.duplicateTitle"),
-          message: t("library.duplicateBody", { word: duplicateWord.targetText }),
-          confirmLabel: t("library.addDuplicate"),
-          cancelLabel: t("common.cancel")
+      if (existing) {
+        await db.transaction("rw", db.decks, db.words, async () => {
+          const current = await db.words.get(existing.id);
+          if (!current || current.learningSetupId !== setup.id || current.profileId !== profile.id ||
+            current.targetText !== existing.targetText || current.notes !== existing.notes) {
+            throw new Error("The selected entry changed.");
+          }
+          if (extraDeck && (await db.decks.get(extraDeck))?.learningSetupId !== setup.id) {
+            throw new Error("Destination deck is no longer available.");
+          }
+          // Merge only the new answers so a concurrent deletion stays deleted.
+          const newAnswers = additions?.translations.slice(existing.translations.length) ?? [];
+          const changes = vocabularyAdditions(current, newAnswers.join("; "), extraDeck);
+          if (changes) await db.words.update(current.id, { ...changes, updatedAt: nowIso() });
         });
-        if (!addDuplicate) {
-          requestAnimationFrame(() => wordInput.current?.focus());
-          return;
-        }
+      } else {
+        const timestamp = nowIso();
+        const word: WordEntry = {
+          id: createId("word"),
+          profileId: profile.id,
+          learningSetupId: setup.id,
+          deckId: form.deckId,
+          deckIds: [form.deckId],
+          targetText: form.targetText.trim(),
+          translations,
+          notes: form.notes.trim(),
+          createdAt: timestamp,
+          updatedAt: timestamp
+        };
+        await db.transaction("rw", db.decks, db.words, db.cards, async () => {
+          const deck = await db.decks.get(word.deckId);
+          if (!deck || deck.learningSetupId !== setup.id) throw new Error("Destination deck is no longer available.");
+          const current = await db.words.where("learningSetupId").equals(setup.id).toArray();
+          const others = groupMeanings(current).get(vocabularyIdentity(word).term) ?? [];
+          if (needsMeaningNote(word.notes, others)) throw new Error("Meaning needs a distinct note.");
+          await db.words.add(word);
+          await ensureCardsForWords([word]);
+        });
       }
-
-      const timestamp = nowIso();
-      const word: WordEntry = {
-        id: createId("word"),
-        profileId: profile.id,
-        learningSetupId: setup.id,
-        deckId: form.deckId,
-        deckIds: [form.deckId],
-        targetText: form.targetText.trim(),
-        translations,
-        notes: form.notes.trim(),
-        createdAt: timestamp,
-        updatedAt: timestamp
-      };
-      await db.transaction("rw", db.decks, db.words, db.cards, async () => {
-        const deck = await db.decks.get(word.deckId);
-        if (!deck || deck.learningSetupId !== setup.id) throw new Error("Destination deck is no longer available.");
-        await db.words.add(word);
-        await ensureCardsForWords([word]);
-      });
     } catch {
       setWordStatus(t("status.saveFailed"));
       return;
@@ -2019,7 +2056,8 @@ function LibraryView({
     const savedWord = form.targetText.trim();
     const savedDeck = decks.find((deck) => deck.id === form.deckId)?.name ?? "";
     resetWordForm();
-    setLastAdded({ word: savedWord, deck: savedDeck });
+    setLastAdded(existing ? null : { word: savedWord, deck: savedDeck });
+    if (existing) setWordStatus(t("status.saved"));
     await onRefresh();
   }
 
@@ -2045,6 +2083,8 @@ function LibraryView({
   }
 
   function resetWordForm() {
+    setExistingDraft(undefined);
+    setSeparateEntry(false);
     setForm({ ...emptyWordForm, deckId: form.deckId || preferredLibraryDeckId(decks, setup.baseLanguage) });
     clearSuggestions();
     setWordFormSubmitted(false);
@@ -2099,6 +2139,7 @@ function LibraryView({
   );
 
   function editWord(word: WordEntry) {
+    setEditFailed(false);
     const deckIds = wordDeckIds(word);
     const primaryDeckId = deckIds.includes(word.deckId) ? word.deckId : deckIds[0] ?? preferredLibraryDeckId(decks, setup.baseLanguage);
     setEditingWord(word);
@@ -2129,38 +2170,48 @@ function LibraryView({
 
   async function updateWord(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editingWord) {
+    if (!editingWord || savingEdit) {
       return;
     }
 
+    setEditFailed(false);
     setEditFormSubmitted(true);
     const translations = splitTranslations(editForm.translations);
     const selectedDeckIds = editDeckIds.length > 0 ? editDeckIds : [editForm.deckId].filter(Boolean);
     const primaryDeckId = selectedDeckIds.includes(editForm.deckId) ? editForm.deckId : selectedDeckIds[0];
-    if (!editForm.targetText.trim() || translations.length === 0 || !primaryDeckId || selectedDeckIds.length === 0) {
+    if (!editForm.targetText.trim() || translations.length === 0 || !primaryDeckId || selectedDeckIds.length === 0 || editConflict) {
+      const form = event.currentTarget;
+      requestAnimationFrame(() => form.querySelector<HTMLElement>("[aria-invalid=true]")?.focus());
       return;
     }
 
-    if (editDuplicateWord) {
-      const addDuplicate = await confirm({
-        title: t("library.duplicateTitle"),
-        message: t("library.duplicateBody", { word: editDuplicateWord.targetText }),
-        confirmLabel: t("library.addDuplicate"),
-        cancelLabel: t("common.cancel")
+    setSavingEdit(true);
+    try {
+      await db.transaction("rw", db.words, db.decks, async () => {
+        const words = await db.words.where("learningSetupId").equals(setup.id).toArray();
+        const current = words.find((word) => word.id === editingWord.id);
+        if (!current || current.updatedAt !== editingWord.updatedAt) throw new Error("The selected entry changed.");
+        const selectedDecks = await db.decks.bulkGet(selectedDeckIds);
+        if (selectedDecks.some((deck) => deck?.learningSetupId !== setup.id)) throw new Error("Deck no longer available.");
+        const others = (groupMeanings(words).get(editTerm) ?? []).filter((word) => word.id !== current.id);
+        if (needsMeaningNote(editForm.notes, others, vocabularyIdentity(current).term === editTerm)) {
+          throw new Error("Meaning needs a distinct note.");
+        }
+        await db.words.update(current.id, {
+          targetText: editForm.targetText.trim(),
+          translations,
+          notes: editForm.notes.trim(),
+          deckId: primaryDeckId,
+          deckIds: selectedDeckIds,
+          updatedAt: nowIso()
+        });
       });
-      if (!addDuplicate) {
-        return;
-      }
+    } catch {
+      setEditFailed(true);
+      return;
+    } finally {
+      setSavingEdit(false);
     }
-
-    await db.words.update(editingWord.id, {
-      targetText: editForm.targetText.trim(),
-      translations,
-      notes: editForm.notes.trim(),
-      deckId: primaryDeckId,
-      deckIds: selectedDeckIds,
-      updatedAt: nowIso()
-    });
     closeEditModal();
     onStatus(t("status.saved"));
     await onRefresh();
@@ -2200,6 +2251,7 @@ function LibraryView({
             <VocabularyScanner
               setup={setup}
               translationLimitReached={translationLimitReached}
+              onEditSaved={editWord}
               decks={decks}
               defaultDeckId={preferredLibraryDeckId(decks, setup.baseLanguage)}
               onRefresh={onRefresh}
@@ -2231,13 +2283,17 @@ function LibraryView({
                   <input
                     ref={wordInput}
                     data-autofocus
-                    className={`app-input capture-input ${duplicateWord || targetMissing ? "app-input-warning" : ""}`}
+                    className={`app-input capture-input ${targetMissing ? "app-input-warning" : ""}`}
                     value={form.targetText}
                     onChange={(event) => {
                       clearSuggestions();
                       setWordStatus("");
                       setLastAdded(null);
-                      setForm({ ...form, targetText: event.target.value });
+                      if (normalizeDuplicateText(event.target.value) !== normalizeDuplicateText(form.targetText)) {
+                        setExistingDraft(undefined);
+                        setSeparateEntry(false);
+                      }
+                      setForm(reviseMeaning(form, { targetText: event.target.value }));
                     }}
                     placeholder={t("library.targetPlaceholder")}
                     lang={setup.targetLanguage}
@@ -2247,8 +2303,55 @@ function LibraryView({
                     aria-invalid={targetMissing}
                   />
                   {targetMissing ? <span className="app-warning-text text-xs">{t("library.targetRequired")}</span> : null}
-                  {duplicateWord ? <span className="app-warning-text text-xs">{t("library.duplicateInline")}</span> : null}
                 </Label>
+                {duplicateWord ? (
+                  <div className="app-subpanel grid min-w-0 gap-2 p-3 text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong className="app-heading">{t(existing ? "library.updateExisting" : "library.duplicateTitle")}</strong>
+                      <button className="text-button text-xs" type="button" title={existing ? t("library.separateEntry") : undefined} onClick={() => {
+                        clearSuggestions();
+                        setSeparateEntry(!separateEntry);
+                        setWordFormSubmitted(false);
+                        setWordStatus("");
+                      }}>
+                        {existing ? <Plus size={15} aria-hidden="true" /> : null}
+                        {t(existing ? "common.add" : "library.updateExisting")}
+                      </button>
+                    </div>
+                    {existing && matches.length > 1 ? (
+                      <AppSelect
+                        ariaLabel={t("library.updateExisting")}
+                        value={existing.id}
+                        options={matches.map((word) => ({
+                          value: word.id, label: [word.translations.join("; "), word.notes].filter(Boolean).join(" · ")
+                        }))}
+                        wrap
+                        onChange={(id) => {
+                          const match = matches.find((word) => word.id === id);
+                          if (match) setExistingDraft(existingWordDraft(match));
+                        }}
+                      />
+                    ) : null}
+                    {existing ? (
+                      <div className="grid gap-1 break-words" role="status">
+                        <span>{t("nav.decks")} · {decks.filter((deck) => assigned.includes(deck.id)).map((deck) => deck.name).join(", ")}</span>
+                        {existing.notes ? <span className="app-muted">{existing.notes}</span> : null}
+                      </div>
+                    ) : (
+                      <>
+                        <p className="app-muted">{t("library.meaningHint")}</p>
+                        {matches.map((word) => (
+                          <div key={word.id} className="flex items-center justify-between gap-2">
+                            <span className="min-w-0 wrap-anywhere">{[word.translations.join("; "), meaningNote(word)].filter(Boolean).join(" · ")}</span>
+                            <button type="button" className="text-button shrink-0" onClick={() => editWord(word)}>
+                              {t("common.edit")}
+                            </button>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                ) : null}
               </div>
 
               <div className="grid gap-2">
@@ -2270,7 +2373,7 @@ function LibraryView({
                 {suggestions.length > 0 ? (
                   <div className="flex flex-wrap gap-2" role="group" aria-label={t("library.suggestions")}>
                     {suggestions.map((suggestion) => {
-                      const chosen = splitTranslations(form.translations).includes(suggestion.text);
+                      const chosen = splitTranslations(translationsValue).includes(suggestion.text);
                       return (
                         <button
                           key={`${suggestion.text}-${suggestion.confidence}`}
@@ -2279,9 +2382,9 @@ function LibraryView({
                           aria-pressed={chosen}
                           lang={setup.baseLanguage}
                           onClick={() => {
-                            const next = splitTranslations(form.translations).filter((value) => value !== suggestion.text);
+                            const next = splitTranslations(translationsValue).filter((value) => value !== suggestion.text);
                             if (!chosen) next.push(suggestion.text);
-                            setForm({ ...form, translations: next.join("; ") });
+                            changeTranslations(next.join("; "));
                           }}
                         >
                           {chosen ? <Check size={15} strokeWidth={3} aria-hidden="true" /> : null}
@@ -2293,8 +2396,8 @@ function LibraryView({
                 ) : null}
                 <input
                   className={`app-input ${translationsMissing ? "app-input-warning" : ""}`}
-                  value={form.translations}
-                  onChange={(event) => setForm({ ...form, translations: event.target.value })}
+                  value={translationsValue}
+                  onChange={(event) => changeTranslations(event.target.value)}
                   aria-label={t("common.translations")}
                   placeholder={t("ui.translationsPlaceholder")}
                   lang={setup.baseLanguage}
@@ -2305,33 +2408,52 @@ function LibraryView({
                   aria-describedby={wordTranslationHintId}
                 />
                 {translationsMissing ? <span className="app-warning-text text-xs">{t("library.translationsRequired")}</span> : null}
-                <p id={wordTranslationHintId} className="capture-hint app-muted text-xs">{t("library.translationHint")}</p>
+                <p id={wordTranslationHintId} className="capture-hint app-muted text-xs">{t(existing ? "library.addTranslationsHint" : "library.translationHint")}</p>
               </div>
 
-              <div className="capture-options">
+              {draft && availableDecks.length > 0 ? (
                 <AppSelect
-                  value={form.deckId}
-                  ariaLabel={t("common.deck")}
+                  ariaLabel={t("library.extraDeck")}
+                  value={extraDeck}
                   disabled={savingWord}
                   placement="above"
                   wrap
-                  options={decks.map((deck) => ({ value: deck.id, label: deck.name }))}
-                  onChange={(deckId) => setForm({ ...form, deckId })}
+                  options={[{ value: "", label: t("library.extraDeck") }, ...availableDecks.map((deck) => ({ value: deck.id, label: deck.name }))]}
+                  onChange={(deckId) => setExistingDraft({ ...draft, deckId })}
                 />
-                {!notesOpen && !form.notes ? (
-                  <button className="app-button app-button-secondary" type="button" onClick={() => setNotesOpen(true)}>
-                    <Plus size={16} />
-                    {t("ui.note")}
-                  </button>
-                ) : null}
-              </div>
-              {notesOpen || form.notes ? (
-                <Label text={`${t("common.notes")} (${t("common.optional")})`}>
+              ) : null}
+              {!draft ? (
+                <div className="capture-options">
+                  <AppSelect
+                    value={form.deckId}
+                    ariaLabel={t("common.deck")}
+                    disabled={savingWord}
+                    placement="above"
+                    wrap
+                    options={decks.map((deck) => ({ value: deck.id, label: deck.name }))}
+                    onChange={(deckId) => setForm({ ...form, deckId })}
+                  />
+                  {!showNotes ? (
+                    <button className="app-button app-button-secondary" type="button" onClick={() => setNotesOpen(true)}>
+                      <Plus size={16} />
+                      {t("ui.note")}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {!existing && showNotes && !form.notes.trim() && captureDialog === "word" && !editingWord ? (
+                <ClueSuggestion setup={setup} term={form.targetText} translations={form.translations} others={matches}
+                  onChoose={(notes) => setForm({ ...form, notes, suggestedClue: true })} />
+              ) : null}
+              {!existing && showNotes ? (
+                <Label text={noteRequired ? t("library.meaningNote") : `${t("common.notes")} (${t("common.optional")})`}>
                   <textarea
                     className="app-input library-note-input"
+                    required={noteRequired}
+                    aria-invalid={noteConflict}
                     value={form.notes}
-                    onChange={(event) => setForm({ ...form, notes: event.target.value })}
-                    placeholder={t("library.notesPlaceholder")}
+                    onChange={(event) => setForm(reviseMeaning(form, { notes: event.target.value }))}
+                    placeholder={t(noteRequired ? "library.meaningNote" : "library.notesPlaceholder")}
                     autoCapitalize="sentences"
                     autoFocus={notesOpen && !form.notes}
                   />
@@ -2347,9 +2469,10 @@ function LibraryView({
                 <button className="app-button app-button-ghost" type="button" onClick={resetWordForm} disabled={savingWord}>
                   {t("common.reset")}
                 </button>
-                <button className="app-button app-button-primary app-button-large" type="submit" disabled={savingWord}>
-                  {savingWord ? <LoadingIndicator label={t("ui.addAndNext")} /> : null}
-                  {t("ui.addAndNext")}
+                <button className="app-button app-button-primary app-button-large" type="submit"
+                  disabled={savingWord || noteConflict || Boolean(existing && !additions)}>
+                  {savingWord ? <LoadingIndicator label={t(existing ? "common.save" : "ui.addAndNext")} /> : null}
+                  {t(existing ? "common.save" : "ui.addAndNext")}
                   <ArrowRight size={19} strokeWidth={2.4} />
                 </button>
               </div>
@@ -2360,8 +2483,8 @@ function LibraryView({
       ) : null}
 
       {editingWord ? (
-        <Modal title={t("common.edit")} onClose={closeEditModal}>
-          <form className="grid gap-3" onSubmit={updateWord} noValidate>
+        <Modal title={t("common.edit")} onClose={closeEditModal} closeDisabled={savingEdit}>
+          <form className="word-edit-form grid gap-3" onSubmit={updateWord} noValidate>
             <Label
               text={
                 <span className="flex items-center gap-1.5">
@@ -2371,9 +2494,9 @@ function LibraryView({
               }
             >
               <input
-                className={`app-input ${editDuplicateWord || editTargetMissing ? "app-input-warning" : ""}`}
+                className={`app-input ${editTargetMissing ? "app-input-warning" : ""}`}
                 value={editForm.targetText}
-                onChange={(event) => setEditForm({ ...editForm, targetText: event.target.value })}
+                onChange={(event) => setEditForm(reviseMeaning(editForm, { targetText: event.target.value }))}
                 placeholder={t("library.targetPlaceholder")}
                 lang={setup.targetLanguage}
                 autoCapitalize="none"
@@ -2383,7 +2506,6 @@ function LibraryView({
                 data-autofocus
               />
               {editTargetMissing ? <span className="app-warning-text text-xs">{t("library.targetRequired")}</span> : null}
-              {editDuplicateWord ? <span className="app-warning-text text-xs">{t("library.duplicateInline")}</span> : null}
             </Label>
             <Label
               text={
@@ -2396,7 +2518,7 @@ function LibraryView({
               <input
                 className={`app-input ${editTranslationsMissing ? "app-input-warning" : ""}`}
                 value={editForm.translations}
-                onChange={(event) => setEditForm({ ...editForm, translations: event.target.value })}
+                onChange={(event) => setEditForm(reviseMeaning(editForm, { translations: event.target.value }))}
                 placeholder={t("library.translationHint")}
                 lang={setup.baseLanguage}
                 autoCapitalize="none"
@@ -2416,15 +2538,22 @@ function LibraryView({
                 ).map((deck) => ({ value: deck.id, label: deck.name }))}
                 onChange={(deckId) => setEditForm({ ...editForm, deckId })}
               />
-              <Label text={`${t("common.notes")} (${t("common.optional")})`}>
+              <Label text={editOthers.length ? t("library.meaningNote") : `${t("common.notes")} (${t("common.optional")})`}>
                 <textarea
                   className="app-input min-h-20"
+                  required={editOthers.length > 0}
+                  aria-invalid={editConflict}
                   value={editForm.notes}
-                  onChange={(event) => setEditForm({ ...editForm, notes: event.target.value })}
+                  onChange={(event) => setEditForm(reviseMeaning(editForm, { notes: event.target.value }))}
                   placeholder={t("library.notesPlaceholder")}
                 />
+                {editOthers.length ? <span className={editConflict ? "app-warning-text text-xs" : "app-muted text-xs"}>{t("library.meaningHint")}</span> : null}
               </Label>
             </div>
+            {!editForm.notes.trim() && (editOthers.length > 0 || (noteRequired && matches.some((word) => word.id === editingWord.id))) ? (
+              <ClueSuggestion setup={setup} term={editForm.targetText} translations={editForm.translations} others={editOthers}
+                onChoose={(notes) => setEditForm({ ...editForm, notes, suggestedClue: true })} />
+            ) : null}
             <div className="app-subpanel grid gap-2 p-3">
               <h3 className="app-heading text-sm font-semibold">{t("library.deckAssignments")}</h3>
               <div className="grid gap-1">
@@ -2450,10 +2579,18 @@ function LibraryView({
                 })}
               </div>
             </div>
-            <div className="app-divider flex flex-wrap items-center justify-end gap-2 border-t pt-3">
+            <div className="word-edit-footer flex flex-wrap items-center justify-end gap-2"
+              onPointerDown={(event) => {
+                // Keep the keyboard in place until the tapped button receives its click.
+                const field = document.activeElement;
+                if (event.button === 0 && (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
+                  field.form === event.currentTarget.closest("form")) event.preventDefault();
+              }}>
+              {editFailed ? <p className="app-warning-text w-full text-sm" role="alert">{t("status.saveFailed")}</p> : null}
               <button
                 className="app-button app-button-ghost app-text-danger mr-auto"
                 type="button"
+                disabled={savingEdit}
                 onClick={() => {
                   const word = editingWord;
                   closeEditModal();
@@ -2463,10 +2600,11 @@ function LibraryView({
                 <Trash2 size={17} />
                 {t("common.delete")}
               </button>
-              <button className="app-button app-button-ghost" type="button" onClick={closeEditModal}>
+              <button className="app-button app-button-ghost" type="button" disabled={savingEdit} onClick={closeEditModal}>
                 {t("common.cancel")}
               </button>
-              <button className="app-button app-button-primary" type="submit">
+              <button className="app-button app-button-primary" type="submit" disabled={savingEdit || editConflict}>
+                {savingEdit ? <LoadingIndicator label={t("common.save")} /> : null}
                 {t("common.save")}
               </button>
             </div>
@@ -3403,11 +3541,11 @@ function SettingsView({
       };
 
       const existingWords = await db.words.where("learningSetupId").equals(activeSetup.id).toArray();
-      const existingTargets = new Set(existingWords.map((word) => word.targetText.trim().toLocaleLowerCase()));
+      const existingTargets = new Set(existingWords.map((word) => normalizeDuplicateText(word.targetText)));
       const importedWords: WordEntry[] = [];
 
       for (const row of importedRows) {
-        const normalizedTarget = row.targetText.trim().toLocaleLowerCase();
+        const normalizedTarget = normalizeDuplicateText(row.targetText);
         if (existingTargets.has(normalizedTarget)) {
           continue;
         }
@@ -3460,7 +3598,7 @@ function SettingsView({
   }
 
   const translationsUsed = usage?.count ?? 0;
-  const translationPercent = Math.min(100, Math.round((translationsUsed / myMemoryDailyLimit) * 100));
+  const translationPercent = Math.min(100, Math.round((translationsUsed / translationDailyLimit) * 100));
   const editingSetup = learningSetups.find((setup) => setup.id === editingSetupLanguagesId) ?? null;
   const languageOptions = languageCodes.map((code) => ({
     value: code,
@@ -3731,7 +3869,7 @@ function SettingsView({
       <SettingsGroup title={t("settings.usage")}>
         <div className="settings-row settings-usage">
           <span className="settings-row-text">
-            <span className="settings-row-title">{t("ui.lookupsUsed", { used: translationsUsed, limit: myMemoryDailyLimit })}</span>
+            <span className="settings-row-title">{t("ui.lookupsUsed", { used: translationsUsed, limit: translationDailyLimit })}</span>
             <span className="settings-usage-meter" aria-hidden="true"><span style={{ width: `${translationPercent}%` }} /></span>
           </span>
           <span className={`settings-status-pill ${online ? "settings-status-online" : "settings-status-offline"}`}>
@@ -4031,8 +4169,8 @@ function UsageBadge({ usage, compact = false }: { usage: TranslationUsage | null
   const { t } = useTranslation();
   const tooltipId = useId();
   const count = usage?.count ?? 0;
-  const remaining = Math.max(0, myMemoryDailyLimit - count);
-  const percent = Math.min(100, Math.round((count / myMemoryDailyLimit) * 100));
+  const remaining = Math.max(0, translationDailyLimit - count);
+  const percent = Math.min(100, Math.round((count / translationDailyLimit) * 100));
 
   return (
     <div
@@ -4056,7 +4194,7 @@ function UsageBadge({ usage, compact = false }: { usage: TranslationUsage | null
       <p className="mt-1 text-xs opacity-75">{remaining} {t("settings.requestsRemaining")}</p>
       <span id={tooltipId} className="tooltip-bubble" role="tooltip">
         <span className="tooltip-title">{t("settings.usage")}</span>
-        <span>{count} / {myMemoryDailyLimit} {t("common.today")}</span>
+        <span>{count} / {translationDailyLimit} {t("common.today")}</span>
         <span>{remaining} {t("settings.requestsRemaining")}</span>
       </span>
     </div>
@@ -4497,10 +4635,6 @@ function filterWordsByScope(words: WordEntry[], scope: ScopeSelection): WordEntr
   return words.filter((word) => wordDeckIds(word).includes(scope.deckId));
 }
 
-function wordDeckIds(word: WordEntry): string[] {
-  return mergeDeckIds(word.deckIds, word.deckId);
-}
-
 function mergeDeckIds(deckIds: string[] | undefined, deckId: string): string[] {
   return Array.from(new Set([...(deckIds ?? []), deckId].filter(Boolean)));
 }
@@ -4579,7 +4713,7 @@ function getPrompt(studyCard: StudyCard): string {
 }
 
 function getAcceptedAnswers(studyCard: StudyCard): string[] {
-  return studyCard.card.direction === "target-base" ? studyCard.word.translations : [studyCard.word.targetText];
+  return studyCard.card.direction === "target-base" ? studyCard.alternatives ?? studyCard.word.translations : [studyCard.word.targetText];
 }
 
 function getGradedAnswers(studyCard: StudyCard): string[] {

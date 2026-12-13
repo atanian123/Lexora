@@ -4147,6 +4147,20 @@ button.settings-row:disabled {
   background: var(--border-subtle);
 }
 
+.app-task-dialog:has(.word-edit-form) {
+  scroll-padding-block: 5rem;
+}
+
+.word-edit-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  margin: 0 -1rem -1rem;
+  padding: 0.75rem 1rem calc(0.75rem + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--surface-card-border);
+  background: var(--bg-surface);
+}
+
 /* On phones the action bar of a sheet stays in reach above the keyboard and the list. */
 @media (max-width: 639px) {
   .capture-footer,

@@ -17,9 +17,74 @@ const { findVocabularyCards, recognizeVocabularyCards } = await vite.ssrLoadModu
 const { chooseNotebookRotation, isColumnPairedPaste, nextNotebookRotation, notebookRotationOptions, parseScannedVocabulary, readPassageText, scoreNotebookReading, selectPassageLookups } =
   await vite.ssrLoadModule("/src/lib/vocabularyScan.ts");
 const { findNotebookDashLayout, formatNotebookColumns, parsePastedNotebookColumns, readNotebookDashRows } = await vite.ssrLoadModule("/src/lib/notebookScan.ts");
-const { findDuplicateVocabularyRows, scanEntryContent, vocabularyIdentitiesMatch, vocabularyIdentity } = await vite.ssrLoadModule("/src/lib/vocabulary.ts");
+const { existingWordDraft, findDuplicateVocabularyRows, groupMeanings, needsMeaningNote, practiceMeaning, reviseMeaning, scanEntryContent,
+  vocabularyAdditions, vocabularyIdentitiesMatch, vocabularyIdentity, wordDeckIds } = await vite.ssrLoadModule("/src/lib/vocabulary.ts");
 const { acceptedTranslationForms, evaluateAnswer } = await vite.ssrLoadModule("/src/lib/matching.ts");
 const { closestAnswer, diffAnswer } = await vite.ssrLoadModule("/src/lib/answerDiff.ts");
+
+test("separate meanings need distinct clues on both entries and keep separate accepted answers", () => {
+  const bank = { targetText: "banco", translations: ["bank"], notes: "Money", deckId: "finance" };
+  const bench = { targetText: " Banco ", translations: ["bench"], notes: "In a park", deckId: "outdoors" };
+  assert.equal(needsMeaningNote("", []), false);
+  for (const note of ["", "  ", " money! ", "..."]) assert.equal(needsMeaningNote(note, [bank]), true);
+  assert.equal(needsMeaningNote(bench.notes, [{ ...bank, notes: "" }]), true);
+  assert.equal(needsMeaningNote(bench.notes, [bank]), false);
+  assert.equal(needsMeaningNote("", [bank], true), true);
+  assert.equal(needsMeaningNote("Money", [bank], true), true);
+  assert.equal(needsMeaningNote("Money", [{ ...bench, notes: "" }], true), false);
+  const group = groupMeanings([bank, bench]).get("banco");
+  assert.deepEqual(practiceMeaning(bank, [bank]), {});
+  assert.equal(practiceMeaning(bank, group).clue, "Money");
+  assert.equal(practiceMeaning(bench, group).clue, "In a park");
+  assert.equal(practiceMeaning(bench, group).alternatives, undefined);
+  assert.deepEqual(findDuplicateVocabularyRows([{ ...bank, notes: "money!" }, bench], [vocabularyIdentity(bank)]), new Set([0]));
+});
+
+test("old entries preserve inline clues and allow all answers for identical prompts", () => {
+  const bank = { targetText: "banco", translations: ["bank"], notes: "" };
+  const bench = { targetText: "banco", translations: ["bench"], notes: "" };
+  assert.deepEqual(practiceMeaning(bank, [bank, bench]).alternatives, ["bank", "bench"]);
+  const annotated = { ...bench, translations: ["bench (In a park)"] };
+  assert.equal(practiceMeaning(annotated, [bank, annotated]).clue, "In a park");
+});
+
+test("changing a selected meaning retires generated clues but keeps learner edits", () => {
+  const form = { targetText: "banco", translations: "Bank", notes: "Geld abheben", suggestedClue: true };
+  assert.equal(reviseMeaning(form, { targetText: "carta" }).notes, "");
+  assert.equal(reviseMeaning(form, { translations: "Sitzbank" }).notes, "");
+  assert.equal(reviseMeaning(form, { translations: " Bank " }).notes, "Geld abheben");
+  const manual = reviseMeaning(form, { notes: "Eine eigene Notiz" });
+  assert.equal(reviseMeaning(manual, { translations: "Sitzbank" }).notes, manual.notes);
+  assert.equal(form.notes, "Geld abheben");
+});
+
+test("existing-word drafts start with just the saved answers and no new deck", () => {
+  const saved = { id: "seat", translations: ["Sitzbank"], deckId: "outdoors" };
+  const draft = existingWordDraft(saved);
+  assert.deepEqual(draft, { id: "seat", translations: "Sitzbank", deckId: "" });
+  assert.equal(vocabularyAdditions(saved, draft.translations, draft.deckId), undefined);
+});
+
+test("extends a saved entry without replacing its answers, primary deck or earlier assignments", () => {
+  const word = { deckId: "numbers", deckIds: ["basics", "numbers"], translations: ["fünf", "die Fünf"] };
+  assert.deepEqual(vocabularyAdditions(word, " FÜNF ; die   fünf ; fünf Stück; FÜNF STÜCK ", "practice"), {
+    deckIds: ["basics", "numbers", "practice"], translations: ["fünf", "die Fünf", "fünf Stück"]
+  });
+  assert.equal(vocabularyAdditions(word, "fünf", "basics"), undefined);
+  assert.equal(vocabularyAdditions(word, " ; ", ""), undefined);
+  assert.deepEqual(vocabularyAdditions(word, "fünf Stück", ""), {
+    deckIds: ["basics", "numbers"], translations: ["fünf", "die Fünf", "fünf Stück"]
+  });
+  assert.deepEqual(word.translations, ["fünf", "die Fünf"]);
+  assert.deepEqual(word.deckIds, ["basics", "numbers"]);
+});
+
+test("deck-only additions retain legacy primary assignments and all saved translations", () => {
+  const word = { deckId: "numbers", translations: ["fünf"] };
+  assert.deepEqual(wordDeckIds(word), ["numbers"]);
+  assert.deepEqual(vocabularyAdditions(word, "", "basics"), { deckIds: ["numbers", "basics"], translations: ["fünf"] });
+  assert.deepEqual(wordDeckIds({ ...word, deckIds: ["basics"] }), ["basics", "numbers"]);
+});
 
 test("exercise answers allow optional sentence punctuation in both directions", () => {
   assert.equal(evaluateAnswer("Qué tiempo hace hoy", ["¿Qué tiempo hace hoy?"]), "correct");

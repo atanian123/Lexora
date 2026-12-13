@@ -11,7 +11,7 @@ The app is designed for personal and small-family use in phase 1: all learning d
 - Multiple learning setups per profile, for example Spanish from German and French from German.
 - Separate app language and study languages.
 - Word and phrase library with translations, notes, decks, filters, and search.
-- Translation suggestions through MyMemory, with manual entry always available.
+- Translation suggestions and optional meaning clues through Cloudflare Workers AI, with manual entry available offline.
 - Typed flashcard practice with answer checking, close-answer handling, and FSRS scheduling.
 - Per-direction review history: target to base and base to target are tracked independently.
 - Full JSON backup and restore, Google Drive cloud backup, plus CSV word import/export.
@@ -74,7 +74,8 @@ Supported actions:
 
 - Add a word or phrase in the active target language.
 - Scan a photo of target-language words for translation suggestions, or scan a photo of vocabulary that already includes translations. Review and edit the entries before importing them into a deck.
-- Fetch translation suggestions from MyMemory.
+- Fetch translation suggestions or enter your own. For a saved word, add translations or a deck without resetting its practice history.
+- Choose **+ Add** for a separate meaning. Each meaning needs its own clue. Choose a suggested clue or type one, then check that it distinguishes the meaning without giving away the answer. Use **Edit** to add a missing clue to an earlier entry.
 - Add one or more accepted translations.
 - Add optional notes or context.
 - Add entries to the default deck, for example `Standard`, or assign them to another deck.
@@ -85,7 +86,7 @@ Supported actions:
 
 Manual translation entry remains available when offline or when the translation quota is reached. After each save, the word-entry dialog clears the fields, keeps the selected deck, and returns focus to the word field. Close it when you finish adding words.
 
-Photo recognition runs in the browser and downloads its language models when needed. Use one word or phrase per line, or one bilingual pair per row with a separator or a clear gap between columns. Automatic scans use one MyMemory lookup per distinct term, adding example context where it fits and preferring exact machine translations when available.
+Photo recognition runs in the browser and downloads its language models when needed. Use one word or phrase per line, or one bilingual pair per row with a separator or a clear gap between columns. Automatic scans use one translation lookup per distinct term. The translation icon retries an individual row after a correction.
 
 The Decks screen starts with the newest decks first. It remembers your sort preference and preselects the learning setup’s default deck when you delete a deck and transfer its words.
 
@@ -229,22 +230,20 @@ Lexora is local-first.
 - The app shell is cached by the PWA service worker after the first load.
 - Study and library management work offline.
 - Translation suggestions require network access.
-- Translation requests send only the text and language pair to MyMemory.
+- Translation requests send the entered text and language pair to the configured provider. When a meaning clue is needed, Lexora also sends the selected translations to the Worker. Photos, personal notes, profile details and review history are excluded from the request body.
 - No analytics, tracking scripts, login, or full cloud sync are included in phase 1.
 
 Because Google Drive support is backup-based rather than full sync, users should keep regular backups if the data matters.
 
 ## Translation Provider
 
-Phase 1 uses MyMemory:
+The Lexora Pages build uses a single Cloudflare Worker for translations and meaning clues. Learners need no account or API key. Accepted clues are saved locally in Notes and appear before answering for terms with multiple meanings. Review suggestions before saving.
 
-- Endpoint: `https://api.mymemory.translated.net/get`
-- No API key required.
-- Anonymous usage is limited.
-- Lexora tracks local daily usage and disables suggestion fetching when the limit is reached.
-- Manual translation entry remains available at all times.
+1. To host your own Worker, set the exact frontend origins in `wrangler.jsonc` and choose a rate-limit namespace unique to your account. Run `npx wrangler login`, then `npx wrangler deploy`. The AI binding runs on Cloudflare, including during local Wrangler development.
+2. Set `VITE_LANGUAGE_ENDPOINT=https://<worker>.<subdomain>.workers.dev/lookup` in `.env.local` for local builds or as a GitHub Actions repository variable for Pages. Restart Vite or rebuild after changes. This URL is public. Never put API tokens in Vite variables.
+3. Without an endpoint, independent installations use MyMemory for translations and manual clues. Cloudflare failures leave manual entry available without forwarding a request to another provider.
 
-The translation layer is isolated so additional providers can be added later.
+The app counts up to 500 translation requests per device per day separately for each provider. Clues and translations share the Worker’s 75 requests per minute per IP limit and the account’s Workers AI allowance. Browser origin checks and rate limits reduce accidental use but do not authenticate callers or guarantee a spending cap.
 
 ## Technical Stack
 
@@ -273,7 +272,7 @@ src/
     ids.ts             ID and date helpers
     matching.ts        Answer normalization and close-answer matching
     srs.ts             FSRS scheduling adapter
-    translation.ts     MyMemory provider and usage tracking
+    translation.ts     Language providers and translation usage tracking
   types.ts             Shared domain types
 docs/                  Production build output for static hosting
 ```
@@ -324,7 +323,7 @@ The production build writes to `docs/`. The GitHub Pages build uses `/Lexora/` a
 - No direct Duolingo account integration.
 - No text-to-speech or speech-to-text yet.
 - No public deck sharing.
-- MyMemory is the only translation provider in phase 1.
+- Translation and clue suggestions require a network connection.
 - App data is device/browser-local unless exported manually.
 
 ## Roadmap Direction

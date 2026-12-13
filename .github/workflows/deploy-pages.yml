@@ -36,6 +36,7 @@ jobs:
       - name: Build GitHub Pages bundle
         env:
           VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
+          VITE_LANGUAGE_ENDPOINT: ${{ vars.VITE_LANGUAGE_ENDPOINT || (github.repository == 'atanian123/Lexora' && 'https://lexora-language.atanian.workers.dev/lookup') || '' }}
         run: npm run build:github
 
       - name: Disable Jekyll processing
