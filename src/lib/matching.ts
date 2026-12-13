@@ -1,7 +1,16 @@
 export type MatchResult = "correct" | "close" | "wrong";
 
+// Keep internal punctuation, apostrophes and hyphens significant.
+export function isAnswerEdge(character: string): boolean {
+  return /[\s\p{Terminal_Punctuation}¿¡…«»“”„"]/u.test(character);
+}
+
 export function normalizeAnswer(value: string): string {
-  return value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+  let start = 0;
+  let end = value.length;
+  while (start < end && isAnswerEdge(value[start])) start++;
+  while (end > start && isAnswerEdge(value[end - 1])) end--;
+  return value.slice(start, end).toLocaleLowerCase().replace(/\s+/g, " ");
 }
 
 export function acceptedTranslationForms(translation: string): string[] {
@@ -11,6 +20,7 @@ export function acceptedTranslationForms(translation: string): string[] {
 
 export function evaluateAnswer(answer: string, accepted: string[]): MatchResult {
   const normalizedAnswer = normalizeAnswer(answer);
+  if (!normalizedAnswer) return "wrong";
   const normalizedAccepted = accepted.map(normalizeAnswer).filter(Boolean);
 
   if (normalizedAccepted.includes(normalizedAnswer)) {

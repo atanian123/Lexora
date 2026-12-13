@@ -4074,6 +4074,7 @@ button.settings-row:disabled {
   text-decoration: line-through;
 }
 
+.scan-row-translate,
 .scan-row-remove {
   display: grid;
   width: 2.5rem;
@@ -4086,11 +4087,26 @@ button.settings-row:disabled {
   cursor: pointer;
 }
 
+.scan-row-translate {
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  margin-top: 0.15rem;
+  color: var(--accent);
+  background: var(--accent-surface);
+}
+
+.scan-row-translate:hover:not(:disabled) {
+  background: var(--accent-strong);
+  color: white;
+}
+
 .scan-row-remove:hover:not(:disabled) {
   background: var(--danger-surface);
   color: var(--danger-text);
 }
 
+.scan-row-translate:disabled,
 .scan-row-remove:disabled {
   cursor: not-allowed;
   opacity: 0.5;

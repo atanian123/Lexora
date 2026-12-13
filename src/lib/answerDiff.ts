@@ -1,4 +1,4 @@
-import { levenshtein, normalizeAnswer } from "./matching";
+import { isAnswerEdge, levenshtein, normalizeAnswer } from "./matching";
 
 export interface DiffPart {
   text: string;
@@ -60,6 +60,9 @@ export function closestAnswer(typed: string, accepted: string[]): string | undef
 }
 
 function toParts(letters: string[], kept: boolean[]): DiffPart[] {
+  // Show the original punctuation without marking optional signs as mistakes.
+  for (let i = 0; i < letters.length && isAnswerEdge(letters[i]); i++) kept[i] = true;
+  for (let i = letters.length - 1; i >= 0 && isAnswerEdge(letters[i]); i--) kept[i] = true;
   const parts: DiffPart[] = [];
   letters.forEach((letter, index) => {
     const differs = !kept[index];

@@ -19,6 +19,21 @@ const { chooseNotebookRotation, isColumnPairedPaste, nextNotebookRotation, noteb
 const { findNotebookDashLayout, formatNotebookColumns, parsePastedNotebookColumns, readNotebookDashRows } = await vite.ssrLoadModule("/src/lib/notebookScan.ts");
 const { findDuplicateVocabularyRows, scanEntryContent, vocabularyIdentitiesMatch, vocabularyIdentity } = await vite.ssrLoadModule("/src/lib/vocabulary.ts");
 const { acceptedTranslationForms, evaluateAnswer } = await vite.ssrLoadModule("/src/lib/matching.ts");
+const { closestAnswer, diffAnswer } = await vite.ssrLoadModule("/src/lib/answerDiff.ts");
+
+test("exercise answers allow optional sentence punctuation in both directions", () => {
+  assert.equal(evaluateAnswer("Qué tiempo hace hoy", ["¿Qué tiempo hace hoy?"]), "correct");
+  assert.equal(evaluateAnswer("¡YA no está lloviendo!", ["Ya no está lloviendo"]), "correct");
+  assert.equal(evaluateAnswer("  « Wie ist das Wetter heute ? » ", ["Anders.", "Wie ist das Wetter heute…"]), "correct");
+  assert.equal(evaluateAnswer("Danke, ich bin erleichtert", ["Danke, ich bin erleichtert."]), "correct");
+  assert.equal(evaluateAnswer("?!", ["¡a!", "…"]), "wrong");
+  assert.equal(evaluateAnswer("Que tiempo hace hoy", ["¿Qué tiempo hace hoy?"]), "close");
+  assert.equal(evaluateAnswer("Danke ich bin erleichtert", ["Danke, ich bin erleichtert."]), "close");
+  assert.equal(evaluateAnswer("lami", ["l'ami."]), "close");
+  assert.equal(evaluateAnswer("Hace frío", ["¿Hace calor?"]), "wrong");
+  assert.equal(closestAnswer("hola", ["ola", "¡Hola!"]), "¡Hola!");
+  assert.deepEqual(diffAnswer("ola", "¡Hola!").correct.filter((part) => part.differs), [{ text: "H", differs: true }]);
+});
 const languages = { targetLanguage: "es", baseLanguage: "bg" };
 
 function lines(words, positions, x = 20) {

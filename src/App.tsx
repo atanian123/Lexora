@@ -2199,6 +2199,7 @@ function LibraryView({
           <div hidden={captureDialog !== "scan"}>
             <VocabularyScanner
               setup={setup}
+              translationLimitReached={translationLimitReached}
               decks={decks}
               defaultDeckId={preferredLibraryDeckId(decks, setup.baseLanguage)}
               onRefresh={onRefresh}

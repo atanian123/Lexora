@@ -1,12 +1,12 @@
 import { liveQuery } from "dexie";
-import { ArrowRight, Camera, ClipboardPaste, FileText, ImagePlus, Languages, NotebookPen, Plus, RotateCcw, X } from "lucide-react";
+import { ArrowRight, Camera, ClipboardPaste, FileText, ImagePlus, Languages, LoaderCircle, NotebookPen, Plus, RotateCcw, X } from "lucide-react";
 import { type ChangeEvent, type ReactNode, type SubmitEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { cardDirections, localizedLanguageName } from "../lib/constants";
 import { createInitialCardState, db } from "../lib/db";
 import { createId, nowIso } from "../lib/ids";
-import { fetchScanTranslation } from "../lib/translation";
+import { fetchScanTranslation, fetchTranslationSuggestions } from "../lib/translation";
 import { findDuplicateVocabularyRows, normalizeDuplicateText, scanEntryContent, splitTranslations, vocabularyIdentity, type VocabularyIdentity } from "../lib/vocabulary";
 import type { NotebookScan, ScanMode, ScanRotation, ScannedWord } from "../lib/vocabularyScan";
 import type { Deck, LearningSetup, WordEntry } from "../types";
@@ -40,8 +40,9 @@ function ScanChoice({ name, value, selected, onSelect, children }: {
  * The Scan photo panel of the Add words dialog. The dialog keeps it mounted while it is open,
  * so the photo, reviewed rows, mode and deck survive switching to the Type tab and back.
  */
-export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSavingChange, onImported }: {
+export function VocabularyScanner({ setup, decks, defaultDeckId, translationLimitReached, onRefresh, onSavingChange, onImported }: {
   setup: LearningSetup;
+  translationLimitReached: boolean;
   decks: Deck[];
   defaultDeckId: string;
   onRefresh: () => Promise<void>;
@@ -66,10 +67,12 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
   const [preview, setPreview] = useState<string>();
   const [reading, setReading] = useState<number | null>(null);
   const [translating, setTranslating] = useState<{ current: number; total: number }>();
+  const [rowLookup, setRowLookup] = useState<{ id: string; error?: string }>();
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [saved, setSaved] = useState<VocabularyIdentity[]>([]);
-  const busy = reading !== null || translating !== undefined || saving;
+  const translatingRow = rowLookup && !rowLookup.error ? rowLookup.id : undefined;
+  const busy = reading !== null || translating !== undefined || saving || translatingRow !== undefined;
   const paired = mode === "paired" || mode === "handwritten";
   const destination = decks.some((deck) => deck.id === deckId) ? deckId : defaultDeckId;
   const targetName = localizedLanguageName(setup.targetLanguage, i18n.language);
@@ -274,7 +277,39 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
   }
 
   function updateRow(id: string, changes: Partial<ScannedWord>) {
+    if (rowLookup?.id === id) setRowLookup(undefined);
     setRows((current) => current?.map((row) => row.id === id ? { ...row, ...changes } : row) ?? null);
+  }
+
+  async function translateRow(row: ReviewRow) {
+    const text = scanEntryContent(row).targetText;
+    if (!text || busy || scan.current || translationLimitReached) return;
+    const controller = new AbortController();
+    scan.current = controller;
+    setRowLookup({ id: row.id });
+    let error: string | undefined;
+    try {
+      // Request the corrected text directly, even if the automatic scan lookup found no exact match.
+      const [suggestion] = await fetchTranslationSuggestions(text, setup.targetLanguage, setup.baseLanguage, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
+      });
+      if (controller.signal.aborted) return;
+      if (suggestion && splitTranslations(suggestion.text).length) {
+        updateRow(row.id, { translations: suggestion.text, translationClipped: false });
+        if (message === t("scan.translationIncomplete")) setMessage("");
+      } else {
+        error = t("status.noSuggestions");
+      }
+    } catch (reason) {
+      error = t(reason instanceof Error && reason.message === "daily-limit" ? "status.limitReached" :
+        reason instanceof Error && reason.message === "offline" ? "status.offline" : "scan.translationFailed");
+    } finally {
+      scan.current = null;
+      if (!controller.signal.aborted) {
+        setRowLookup(error ? { id: row.id, error } : undefined);
+        void onRefresh();
+      }
+    }
   }
 
   async function importRows(event: SubmitEvent<HTMLFormElement>) {
@@ -456,6 +491,7 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
                 const targetClipped = !isSkipped && row.targetClipped;
                 const translationClipped = !isSkipped && row.translationClipped;
                 const cropNoteId = `${row.id}-crop`;
+                const translateLabel = t("scan.translateRow", { number: index + 1 });
                 return (
                   <li key={row.id} className={`scan-row ${isSkipped ? "scan-row-skipped" : ""}`}>
                     <span className="scan-row-number" aria-hidden="true">{index + 1}</span>
@@ -492,7 +528,23 @@ export function VocabularyScanner({ setup, decks, defaultDeckId, onRefresh, onSa
                           spellCheck={false}
                           onChange={(event) => updateRow(row.id, { translations: event.target.value, translationClipped: false })}
                         />
+                        <button
+                          type="button"
+                          className="scan-row-translate"
+                          title={translationLimitReached ? t("status.limitReached") : translateLabel}
+                          aria-label={translateLabel}
+                          aria-busy={translatingRow === row.id}
+                          disabled={busy || !row.targetText.trim() || translationLimitReached}
+                          onClick={() => void translateRow(row)}
+                        >
+                          {translatingRow === row.id
+                            ? <LoaderCircle size={16} className="motion-safe:animate-spin" aria-hidden="true" />
+                            : <Languages size={16} aria-hidden="true" />}
+                        </button>
                       </div>
+                      {rowLookup?.id === row.id && rowLookup.error ? (
+                        <span className="scan-row-note" role="status">{rowLookup.error}</span>
+                      ) : null}
                       {targetClipped || translationClipped ? (
                         <span id={cropNoteId} className="scan-row-note">{t("scan.croppedText")}</span>
                       ) : null}
