@@ -13,7 +13,7 @@ const { alignColumnPairs, alignColumns, alignRecognizedVocabularyColumns, estima
   findPrintedVocabularyPage, findVocabularyPage } =
   await vite.ssrLoadModule("/src/lib/vocabularyColumns.ts");
 const { cleanPassageImage, detectGridPaper, isolatePenInk } = await vite.ssrLoadModule("/src/lib/scanImage.ts");
-const { findVocabularyCards } = await vite.ssrLoadModule("/src/lib/vocabularyCards.ts");
+const { findVocabularyCards, recognizeVocabularyCards } = await vite.ssrLoadModule("/src/lib/vocabularyCards.ts");
 const { chooseNotebookRotation, isColumnPairedPaste, nextNotebookRotation, notebookRotationOptions, parseScannedVocabulary, readPassageText, scoreNotebookReading, selectPassageLookups } =
   await vite.ssrLoadModule("/src/lib/vocabularyScan.ts");
 const { findNotebookDashLayout, formatNotebookColumns, parsePastedNotebookColumns, readNotebookDashRows } = await vite.ssrLoadModule("/src/lib/notebookScan.ts");
@@ -51,8 +51,72 @@ function vocabularyScreenshot(light = false) {
     block(317, top + 6, 327, top + 16, [217, 73, 75]);
   }
   block(0, 0, width, height, light ? [253, 253, 253] : [24, 24, 24]);
-  return { width, height, data, divider, text, icons };
+  return { width, height, data, block, divider, text, icons };
 }
+
+function phraseScreenshot() {
+  const screenshot = vocabularyScreenshot(true);
+  const { block } = screenshot;
+  block(90, 10, 270, 24, [170, 170, 170]);
+  function bubble(top, first, second) {
+    const pale = [228, 228, 228];
+    block(35, top - 15, 290, top - 13, pale);
+    for (let i = 0; i < first + second; i += 1) {
+      const y = top + i * 30;
+      block(80, y, i % 2 ? 150 : 270, y + 14, i < first ? [69, 69, 69] : [175, 175, 175]);
+      if (i < first) for (let x = 80; x < 260; x += 6) block(x, y + 18, x + 3, y + 20, pale);
+    }
+    const bottom = top + (first + second) * 30;
+    block(35, bottom, 290, bottom + 2, pale);
+  }
+  bubble(60, 2, 2);
+  bubble(220, 1, 2);
+  bubble(350, 1, 1);
+  return screenshot;
+}
+
+test("requires repeated speaker controls for light phrase bubbles", () => {
+  const screenshot = phraseScreenshot();
+  assert.equal(findVocabularyCards(screenshot), undefined);
+  screenshot.block(48, 73, 70, 91, [22, 160, 224]);
+  assert.equal(findVocabularyCards(screenshot), undefined);
+});
+
+test("joins wrapped phrase lines by position and preserves commas even after a missing OCR line", async (t) => {
+  const screenshot = phraseScreenshot();
+  for (const y of [73, 220, 350]) screenshot.block(48, y, 70, y + 18, [22, 160, 224]);
+  const layout = findVocabularyCards(screenshot);
+  assert.equal(layout.kind, "phrases");
+  assert.ok(layout.ink[120 * screenshot.width + 80] > 200);
+  assert.equal(layout.ink[78 * screenshot.width + 80], 0);
+
+  const context = {
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {}
+  };
+  const original = globalThis.document;
+  t.after(() => {
+    if (original === undefined) delete globalThis.document;
+    else globalThis.document = original;
+  });
+  globalThis.document = { createElement: () => ({ getContext: () => context }) };
+  const sheets = [
+    ["Necesito entregar este", "proyecto hoy.", "Estoy aliviada.", "Gracias, estoy aliviada."],
+    ["Ich muss dieses Projekt heute", "abgeben.", null, "erleichtert.", "Danke, ich bin erleichtert."]
+  ];
+  const scan = await recognizeVocabularyCards(screenshot, true, (_, index) => {
+    const lines = sheets[index].flatMap((text, i) => {
+      const y0 = 10 + i * 24;
+      return text ? [{ text, bbox: { y0, y1: y0 + 14 } }] : [];
+    });
+    return { blocks: [{ paragraphs: [{ lines }] }] };
+  });
+  assert.deepEqual(parseScannedVocabulary(scan, "paired", false, { targetLanguage: "es", baseLanguage: "de" }), [
+    { targetText: "Necesito entregar este proyecto hoy.", translations: "Ich muss dieses Projekt heute abgeben." },
+    { targetText: "Estoy aliviada.", translations: "erleichtert." },
+    { targetText: "Gracias, estoy aliviada.", translations: "Danke, ich bin erleichtert." }
+  ]);
+});
 
 test("reads dark vocabulary cards between uneven toolbar and navigation dividers", () => {
   const screenshot = vocabularyScreenshot();
@@ -150,6 +214,18 @@ test("rejects ruled light pages, irregular dividers, and lists without aligned p
   for (const y of [97, 185, 273, 361]) unpaired.divider(y);
   for (const y of [117, 205, 293]) unpaired.text(y, y !== 205);
   assert.equal(findVocabularyCards(unpaired), undefined);
+});
+
+test("keeps accent reconciliation local to repeated names in the same phrase pair", () => {
+  const pairs = [
+    { first: "El señor Gómez habla.", second: "Herr Gömez spricht." },
+    { first: "Voy a París.", second: "Ich fahre nach Paris." },
+    { first: "Ella habla.", second: "Frau Gömez spricht." }
+  ];
+  assert.deepEqual(parsedPairs(pairs, false, "phrases").map((row) => row.translations),
+    ["Herr Gómez spricht.", "Ich fahre nach Paris.", "Frau Gömez spricht."]);
+  assert.equal(parsedPairs(pairs, true, "phrases")[0].targetText, "Herr Gómez spricht.");
+  assert.equal(parsedPairs(pairs, false, "cards")[0].translations, "Herr Gömez spricht.");
 });
 
 test("imports card words with existing translation and language-order rules", () => {

@@ -57,7 +57,7 @@ export interface ScannedWord {
 }
 
 type RecognizedVocabulary = string | NotebookScan | {
-  layout: "cards" | "columns";
+  layout: "cards" | "phrases" | "columns";
   pairs: RecognizedPair[];
 };
 
@@ -275,13 +275,12 @@ export async function recognizeVocabulary(
     if (!context) throw new Error("Could not read the photo.");
     const image = context.getImageData(0, 0, canvas.width, canvas.height);
     const paired = orderedModels.length > 1;
-    const recognizePart = (sheet: HTMLCanvasElement, index: 0 | 1) => {
+    const cards = await recognizeVocabularyCards(image, paired, (sheet, index) => {
       pass = index;
       totalPasses = paired ? 2 : 1;
       return recognizeWithModel(sheet, orderedModels[index], true);
-    };
-    const cards = await recognizeVocabularyCards(image, paired, recognizePart);
-    if (cards) return { layout: "cards", pairs: cards };
+    });
+    if (cards) return cards;
     if (paired) {
       const isCyrillic = (model: string) => model === "bul" || model === "rus";
       const mixedColumn = isCyrillic(orderedModels[0]) === isCyrillic(orderedModels[1])
@@ -333,6 +332,19 @@ function scopedNotes(value: string, count: number) {
   return parts.map((part) => extractBracketNotes(part).notes);
 }
 
+// A translation model can substitute a local accent in a repeated name.
+// Only reconcile matching, already accented names within the same pair.
+function alignPhraseNames(first: string, second: string) {
+  const accentKey = (word: string) => word.normalize("NFD").replace(/\p{M}/gu, "*");
+  const names = new Map<string, string>();
+  for (const match of first.matchAll(/(?<!\p{L})\p{Lu}\p{Ll}{2,}(?!\p{L})/gu)) {
+    if (!/\p{L}/u.test(first.slice(0, match.index))) continue;
+    const key = accentKey(match[0]);
+    if (key.includes("*")) names.set(key, match[0]);
+  }
+  return second.replace(/\p{L}+/gu, (word) => names.get(accentKey(word)) ?? word);
+}
+
 export function parseScannedVocabulary(text: RecognizedVocabulary, mode: ScanMode, translationFirst: boolean, languages: ScanLanguages): ScannedWord[] {
   function buildWords(raw: ScannedWord, compactTranslations = false) {
     const first = extractBracketNotes(raw.targetText);
@@ -376,6 +388,7 @@ export function parseScannedVocabulary(text: RecognizedVocabulary, mode: ScanMod
     if (text.layout === "notebook") return [];
     return text.pairs.flatMap(({ first, second, firstClipped, secondClipped }) => {
       if (mode === "targetOnly") return buildWords({ targetText: first, translations: "" });
+      if (text.layout === "phrases") second = alignPhraseNames(first, second);
       const row: ScannedWord = translationFirst ? { targetText: second, translations: first } : { targetText: first, translations: second };
       if (translationFirst ? secondClipped : firstClipped) row.targetClipped = true;
       if (translationFirst ? firstClipped : secondClipped) row.translationClipped = true;

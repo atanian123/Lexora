@@ -6,6 +6,8 @@ interface Span {
 }
 
 interface CardLine {
+  continuations?: CardLine[];
+  wordBreaks?: number[];
   top: number;
   bottom: number;
   left: number;
@@ -28,29 +30,33 @@ export async function recognizeVocabularyCards(source: ImageData, includeSecondL
   const firstLines = cards.map(([first]) => first);
   const firstText = await recognizeCardLines(source.width, layout, firstLines, (sheet) => recognizeSheet(sheet, 0));
   const secondText = includeSecondLine
-    ? await recognizeCardLines(source.width, layout, cards.flatMap(([, second]) => second ? [second] : []), (sheet) => recognizeSheet(sheet, 1))
+    ? await recognizeCardLines(source.width, layout, cards.flatMap(([, second]) => second ? [second] : []),
+      (sheet) => recognizeSheet(sheet, 1))
     : undefined;
 
   const recognized = cards.map(([first, second]) => ({
     first: firstText.get(first) ?? "",
     second: second ? secondText?.get(second) ?? "" : ""
   })).filter(({ first, second }) => first || second);
-  if (recognized.length) return recognized;
+  if (recognized.length) return { layout: layout.kind, pairs: recognized };
 }
 
 async function recognizeCardLines(
   sourceWidth: number,
   { ink, cardHeight }: { ink: Uint8Array; cardHeight: number },
-  lines: CardLine[],
+  entries: CardLine[],
   recognizeSheet: (sheet: HTMLCanvasElement) => Promise<Page>
 ) {
   const textByLine = new Map<CardLine, string>();
+  const lines = entries.flatMap((line) => [line, ...(line.continuations ?? [])]);
   if (!lines.length) return textByLine;
 
   // Give each text line a white margin and keep its position so missing lines cannot shift later pairs.
   const padding = Math.max(10, Math.round(cardHeight * 0.08));
   const sheet = document.createElement("canvas");
-  sheet.width = Math.max(...lines.map(({ right, left }) => right - left)) + padding * 2;
+  const extraSpace = Math.round(sourceWidth * 0.01);
+  sheet.width = Math.max(...lines.map(({ right, left, wordBreaks }) =>
+    right - left + (wordBreaks?.length ?? 0) * extraSpace)) + padding * 2;
   sheet.height = lines.reduce((height, line) => height + line.bottom - line.top + padding, padding);
 
   try {
@@ -62,9 +68,11 @@ async function recognizeCardLines(
     const positions = lines.map((line) => {
       const bottom = top + line.bottom - line.top;
       for (let y = line.top; y < line.bottom; y += 1) {
+        let spaces = 0;
         for (let x = line.left; x < line.right; x += 1) {
+          if (line.wordBreaks?.[spaces] === x) spaces += 1;
           const shade = 255 - ink[y * sourceWidth + x];
-          const offset = ((top + y - line.top) * sheet.width + padding + x - line.left) * 4;
+          const offset = ((top + y - line.top) * sheet.width + padding + x - line.left + spaces * extraSpace) * 4;
           image.data.fill(shade, offset, offset + 3);
         }
       }
@@ -88,6 +96,11 @@ async function recognizeCardLines(
       }
     }
 
+    for (const entry of entries) {
+      if (!entry.continuations) continue;
+      const parts = [entry, ...entry.continuations].map((line) => textByLine.get(line));
+      textByLine.set(entry, parts.filter(Boolean).join(" "));
+    }
     return textByLine;
   } finally {
     sheet.width = sheet.height = 0;
@@ -110,7 +123,11 @@ export function findVocabularyCards({ width, height, data }: Pick<ImageData, "wi
   const light = background >= 200;
   if ((!light && background > 100) || backgroundPixels < brightness.length / 2) return;
   const contrastAt = (index: number) => light ? background - brightness[index] : brightness[index] - background;
+  return findListCards(width, height, data, contrastAt, light) ??
+    (light ? findPhraseCards(width, height, data, contrastAt) : undefined);
+}
 
+function findListCards(width: number, height: number, data: Uint8ClampedArray, contrastAt: (index: number) => number, light: boolean) {
   const dividers: Span[] = [];
   const middleLeft = Math.floor(width * 0.2);
   const middleRight = Math.ceil(width * 0.8);
@@ -250,7 +267,109 @@ export function findVocabularyCards({ width, height, data }: Pick<ImageData, "wi
   if (trailing?.lines.length === 1 && matchesTitle(trailing) && trailing.bottom - trailing.top < secondLineOffset + cardHeight * 0.12) {
     cards.push(trailing.lines);
   }
-  return { cards, ink, cardHeight };
+  return { kind: "cards" as const, cards, ink, cardHeight };
+}
+
+// Phrase bubbles have variable widths and heights. Group nearby lines, then
+// use the change from dark to muted text to locate the language boundary.
+function findPhraseCards(width: number, height: number, data: Uint8ClampedArray, contrastAt: (index: number) => number) {
+  const spans: Span[] = [];
+  const ink = new Uint8Array(width * height);
+  const textStart = Math.round(width * 0.21);
+  for (let y = 0; y < height; y += 1) {
+    let pixels = 0;
+    for (let x = textStart; x < width; x += 1) {
+      const index = y * width + x;
+      const contrast = contrastAt(index);
+      // Discard pale outlines and dotted underlines before looking for lines.
+      if (contrast < 44 || isColorful(data, index * 4)) continue;
+      ink[index] = contrast;
+      pixels += 1;
+    }
+    if (pixels >= 2) addToSpans(spans, y, Math.round(width * 0.009));
+  }
+
+  const cards: CardLine[][] = [];
+  const lines = spans.filter(({ start, end }) => end - start + 1 >= width * 0.022);
+  for (let i = 0; i < lines.length;) {
+    const first = i++;
+    while (i < lines.length && lines[i].start - lines[i - 1].end < width * 0.075) i += 1;
+    if (i - first < 2) continue;
+    const target: CardLine[] = [];
+    const translation: CardLine[] = [];
+    for (const { start, end } of lines.slice(first, i)) {
+      let left = width;
+      let right = 0;
+      let peak = 0;
+      for (let y = start; y <= end; y += 1) {
+        for (let x = textStart; x < width; x += 1) {
+          const value = ink[y * width + x];
+          if (!value) continue;
+          left = Math.min(left, x);
+          right = Math.max(right, x + 1);
+          peak = Math.max(peak, value);
+        }
+      }
+      const line = { top: start, bottom: end + 1, left, right };
+      if (peak >= 130) target.push(line);
+      else translation.push(line);
+    }
+    if (!target.length || !translation.length || target[target.length - 1].bottom > translation[0].top) continue;
+    if ([...target, ...translation].some(({ left }) => left > width * 0.25)) continue;
+
+    // Require a colored speaker control beside each phrase, away from page headers.
+    let color = 0;
+    for (let y = target[0].top; y < target[target.length - 1].bottom; y += 1) {
+      for (let x = Math.floor(width * 0.12); x < textStart; x += 1) {
+        if (isColorful(data, (y * width + x) * 4)) color += 1;
+      }
+    }
+    if (color < width * width * 0.0005) continue;
+    for (const line of [...target, ...translation]) {
+      const underlined = line.top < translation[0].top;
+      for (let y = line.top; y < line.bottom; y += 1) {
+        for (let x = line.left; x < line.right; x += 1) {
+          const index = y * width + x;
+          ink[index] = Math.min(255, underlined ? ink[index] * 1.5 : Math.max(0, contrastAt(index) - 20) * 4);
+        }
+      }
+      line.wordBreaks = phraseWordBreaks(line, width, ink, underlined ? contrastAt : undefined);
+    }
+    cards.push([target, translation].map(([line, ...continuations]) => ({ ...line, continuations })));
+  }
+  if (cards.length >= 2) return { kind: "phrases" as const, cards, ink, cardHeight: width * 0.25 };
+}
+
+function phraseWordBreaks(line: CardLine, width: number, ink: Uint8Array, underline?: (index: number) => number) {
+  const breaks: number[] = [];
+  // A break in the dotted underline is evidence for a narrow space only
+  // when there are actual dots under the letters on both sides.
+  function hasDots(left: number, right: number) {
+    if (!underline) return false;
+    for (let y = line.bottom; y < line.bottom + width * 0.022; y += 1) {
+      for (let x = left; x <= right; x += 1) {
+        if (underline(y * width + x) >= 19) return true;
+      }
+    }
+    return false;
+  }
+  const radius = Math.max(1, Math.round(width * 0.0035));
+  const reach = Math.round(width * 0.02);
+  let gap = 0;
+  for (let x = line.left; x < line.right; x += 1) {
+    let peak = 0;
+    for (let y = line.top; y < line.bottom; y += 1) peak = Math.max(peak, ink[y * width + x]);
+    if (peak < 100) {
+      gap += 1;
+      continue;
+    }
+    const middle = x - Math.ceil(gap / 2);
+    if (gap >= width * 0.013) breaks.push(middle);
+    else if (underline && gap >= width * 0.006 && !hasDots(middle - radius, middle + radius) &&
+      hasDots(middle - reach, middle - radius) && hasDots(middle + radius, middle + reach)) breaks.push(middle);
+    gap = 0;
+  }
+  return breaks;
 }
 
 function findCardDividerRun(dividers: Span[]) {
